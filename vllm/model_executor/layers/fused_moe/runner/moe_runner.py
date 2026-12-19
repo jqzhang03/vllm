@@ -685,13 +685,24 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            if getattr(self.routed_experts, "_moe_offload_layer", None) is not None:
+                # Tiered GPU/DRAM/SSD expert weight cache; shared experts are
+                # handled by _maybe_apply_shared_experts above.
+                from vllm.model_executor.offloader.moe.runtime import (
+                    maybe_forward_modular_moe,
+                )
+
+                fused_out = maybe_forward_modular_moe(
+                    self, hidden_states, topk_weights, topk_ids
+                )
+            else:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None

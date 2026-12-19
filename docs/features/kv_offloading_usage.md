@@ -142,6 +142,79 @@ cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
+#### Native DRAM primary backend
+
+Set `"primary_backend": "native"` in `kv_connector_extra_config` to move the
+CPU primary tier's slot pool, key index, reference counts and LRU order into
+the C++ `NativeDramPool` (`vllm.fs_io_C`). The existing `SharedOffloadRegion`
+and the GPU↔DRAM CUDA copy stream stay unchanged, as does the default Python
+primary tier when the key is omitted. Native mode supports only
+`eviction_policy: "lru"` (no custom policy, no ARC), `store_threshold < 2`,
+and does not implement `cpu.retain`/`cpu.release` retention hints or
+request-scoped invalidation hints; other configurations are rejected at
+startup with a clear error.
+
+```json
+{
+  "spec_name": "TieringOffloadingSpec",
+  "cpu_bytes_to_use": 2147483648,
+  "block_size": 64,
+  "primary_backend": "native",
+  "secondary_tiers": [{"type": "native_ssd", "root_dir": "/mnt/nvme/kv_cache"}]
+}
+```
+
+#### SSD write policy (`eager` vs `on_eviction`)
+
+`ssd_write_policy` selects when a chunk is written from the DRAM primary tier
+to its secondary tier.
+
+- `eager` (default, unchanged): `complete_store` publishes the DRAM copy and
+  immediately submits a cascade write to every eligible secondary tier.
+- `on_eviction`: `complete_store` only publishes the DRAM copy. A store
+  (`ON_COMPUTE`) that does not fit in free DRAM slots retains LRU eviction
+  victims in the C++ pool before any slot is overwritten, then writes those
+  victims to SSD asynchronously. The offer is reported as `keys_to_retry` and
+  stored on a later step once the demoted slots are free. A victim whose SSD
+  copy is already published is reclaimed directly without another write.
+  Victims held by in-flight demotions count against a cap of half the DRAM
+  slots; when every slot is referenced (pinned, write-pending, or reserved),
+  stores keep retrying and promotions use the existing allocation-failure /
+  recompute path. A failed, rejected, or skipped demotion releases its slot
+  after consuming the completion; a cold copy may be dropped when SSD cannot
+  accept the write. Promotion allocations keep their eager eviction
+  behaviour, so reloads are never blocked by demotion (a reload may evict a
+  non-reserved cold chunk).
+
+Only `primary_backend: "native"` with exactly one `native_ssd` secondary tier
+is accepted for `on_eviction`; other combinations fail at spec construction.
+The effective policy and the demotion slot cap appear on
+`vllm:kv_offload_config_info` when `on_eviction` is selected.
+
+```json
+{
+  "spec_name": "TieringOffloadingSpec",
+  "cpu_bytes_to_use": 2147483648,
+  "block_size": 64,
+  "primary_backend": "native",
+  "ssd_write_policy": "on_eviction",
+  "secondary_tiers": [
+    {
+      "type": "native_ssd",
+      "root_dir": "/mnt/nvme/kv_cache",
+      "ssd_bytes_to_use": 8589934592
+    }
+  ]
+}
+```
+
+`on_eviction` publishes `vllm:kv_offload_tiering_demotion_*` counters and the
+`vllm:kv_offload_tiering_demotion_reserved_slots` gauge (`submitted`,
+`completed`, `failed`, `dropped`, `reclaimed`, `write_bytes`; all labeled by
+tier). The ordinary `vllm:kv_offload_native_ssd_write_bytes` and
+`vllm:kv_offload_tiering_write_bytes` metrics count the actual demotion writes
+too, so the SSD write volume is directly comparable between the two policies.
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
@@ -177,6 +250,15 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
+| `primary_backend` | no | `python` | multi-tier | `python` keeps the existing `CPUOffloadingManager` primary tier; `native` uses the C++ `NativeDramPool` slot pool (LRU only). See [Native DRAM primary backend](#native-dram-primary-backend). |
+| `ssd_write_policy` | no | `eager` | multi-tier | `eager` cascades every completed primary store to the secondary tiers. `on_eviction` writes a chunk to SSD only when DRAM allocation pressure evicts it; requires `primary_backend: "native"` and exactly one `native_ssd` secondary tier. See [SSD write policy](#ssd-write-policy-eager-vs-on_eviction). |
+| `prefetch_max_requests` | no | `0` | multi-tier | Opt in to bounded queued-request SSD→DRAM prefetch (first version). Maximum concurrently prefetched requests; `0` disables. Requires a `native` primary tier and exactly one `native_ssd` secondary tier; works with `eager` and `on_eviction` writes (prefetch only allocates free DRAM slots). Every budget is all-or-nothing for the candidate's contiguous SSD prefix, counting only the unique new chunks; insufficient budget defers the probe to a later step. See [Bounded queued-request prefetch](#bounded-queued-request-ssdram-prefetch). |
+| `prefetch_max_chunks` | no | `0` | multi-tier | Maximum chunks owned by prefetch (admitted but not yet consumed, evicted or cancelled); required positive when prefetch is enabled. |
+| `prefetch_max_bytes` | no | `0` | multi-tier | Maximum prefetch-owned bytes (chunks × primary chunk size); required positive when prefetch is enabled. |
+| `prefetch_max_inflight_jobs` | no | `0` | multi-tier | Read-queue budget: maximum concurrently in-flight prefetch promotion jobs; required positive when prefetch is enabled. |
+| `prefetch_reserve_free_chunks` | no | `0` | multi-tier | DRAM free slots kept for on-demand promotions: a prefetch is admitted only when `free - staged_on_demand - run >= reserve`. Prefetch allocates from free slots only and never evicts. |
+| `prefetch_timeout_s` | no | `0` | multi-tier | Cancel in-flight prefetch after this many seconds (via the tier's `cancel_load`) when no other request's plan consumes it. `0` disables the timeout. |
+| `native_copy_plan` | no | `false` | CPU/Tiering | Opt in to the C++ cross-layer copy descriptor planner for the direct `blocks_per_chunk == 1` layout. Unsupported layouts fall back to the Python planner. See the [native engine design](../design/native_kv_cache_engine.md). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |
@@ -189,6 +271,52 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
+
+### Bounded queued-request SSD→DRAM prefetch
+
+Setting `prefetch_max_requests > 0` (plus the budgets above) lets the connector
+start SSD→DRAM promotions for requests that are queued in the scheduler but were
+not scheduled in the current step. `OffloadingConnectorScheduler` passes each
+queued request's ordered prefix keys (from the first chunk beyond locally
+computed tokens) to `TieringOffloadingManager.prefetch_request()`; the manager:
+
+1. skips primary `HIT`/`HIT_PENDING` chunks, then probes the contiguous READY
+   SSD run without touching engine lookup counters;
+2. applies the `native_ssd` reload admission (token threshold / read-queue
+   congestion);
+3. splits the contiguous prefix into **shared in-flight progress** (chunks
+   already staged or promoted by another admission/on-demand request) and
+   **unique new chunks**. Only the new chunks are budgeted, counted in
+   `prefetch_{requests,chunks,bytes}` and included in the new promotion job;
+   shared keys are recorded as that request's claims so an owner finishing early
+   keeps the shared job alive, and a shared consumer cancelling or shortening its
+   prefix releases its claims;
+4. admits the whole run only when the request, chunk, byte, read-queue and
+   free-slot-reserve budgets all fit, counting **pending promotions staged in the
+   same step** as already committed budget: the job budget includes staged
+   prefetch entries, the free-slot reserve subtracts the keys of every staged
+   pending load, and on-demand reloads have priority for the read queue (with
+   `max_reload_inflight_jobs > 0`, prefetch leaves at least one read slot free);
+   otherwise the probe is deferred and may be retried on a later step;
+5. queues ordinary promotion jobs whose primary allocation uses free DRAM slots
+   only (`prepare_write_free`), so on-demand promotions keep their reserved room
+   and no resident DRAM data is evicted for prefetch. This also holds under
+   `ssd_write_policy=on_eviction`: prefetch never triggers demotion itself,
+   cold resident blocks still demote under store pressure, and an on-demand
+   reload may evict a prefetched-ready chunk (counted as `evicted_chunks`).
+
+A scheduled request that finds a prefetched chunk while its promotion is still
+in flight sees `HIT_PENDING` through the normal lookup path, waits for the shared
+job, and `commit_hits()` adopts its tier provenance as a disk hit and counts the
+chunks as consumed. Prefetch has its own Prometheus counters
+(`vllm:kv_offload_tiering_prefetch_{probes,requests,chunks,bytes,deferred,consumed_chunks,unused_chunks,cancelled_chunks,evicted_chunks}`).
+When the owning request finishes or a prefetch times out, in-flight prefetch jobs
+are cancelled through `NativeSsdTierManager.cancel_load()` unless another
+request's committed plan or shared claim still consumes their keys; the native
+cancellation reports the readable prefix as a partial result and the ordinary
+completion path releases the unavailable slots once. Budgets are released once
+on rejection, rollback, completion, cancellation and reset; `reset_cache()` drops
+prefetch bookkeeping.
 
 ## Canonical Layout
 
@@ -392,6 +520,82 @@ The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--p
 ```bash
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
+
+### Native SSD (`native_ssd`)
+
+The native SSD tier (`type: "native_ssd"`) stores each offload chunk in one
+preallocated, fixed-capacity slot file. Its key index, byte quota, LRU order,
+reference protection and bounded read/write job queues live in a C++ engine
+(`NativeKVEngine`, compiled into the `fs_io_C` extension); the Python tier only
+validates the layout and translates `TransferJob`s. One GPU block is one offload
+chunk, and the bytes in a slot are exactly the bytes of the primary-tier chunk,
+so the SSD tier reads and writes whole chunks directly. See the
+[native KV cache engine design](../design/native_kv_cache_engine.md).
+
+| Key | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `type` | yes | — | Must be `native_ssd`. |
+| `root_dir` | yes | — | Directory holding the slot file and `native_ssd_config.json`. |
+| `ssd_bytes_to_use` | no | 8 GiB | Fixed byte quota of the slot file; rounded down to whole chunks. |
+| `num_slots` | no | — | Alternative way to size the file; must agree with `ssd_bytes_to_use` when both are given. |
+| `n_read_threads` | no | `2` | Read worker threads, 1–64. |
+| `n_write_threads` | no | `2` | Write worker threads, 1–64. |
+| `max_inflight_jobs` | no | `64` | Per-direction cap on submitted-but-unpolled jobs, 1–64. When full, `submit_*` is rejected and the job is reported as failed. |
+| `read_parallel_min_chunks` | no | `0` | Opt-in bounded intra-job parallel SSD reads: a load job whose readable prefix has at least this many chunks is split into sub-batches (`0` disables, keeping the sequential path; e.g. `64`). Default is off because the measured concurrency control regressed at 4×4K/8×2K (see the native KV cache engine design). |
+| `read_sub_batch_chunks` | no | `32` | Sub-batch size for a parallel load job; the last sub-batch may be shorter. Must be ≥ 1. |
+| `read_max_parallel_batches` | no | `2` | Maximum active (queued or running) sub-batches of one job. |
+| `read_max_inflight_chunks` | no | `0` | Global cap on queued+running sub-batch chunks (0 = unlimited; a positive value must be ≥ `read_sub_batch_chunks`). Only parallel sub-batches are charged; sequential jobs remain bounded by `n_read_threads` and `max_inflight_jobs`. |
+| `read_max_inflight_bytes` | no | `0` | Global cap on queued+running sub-batch bytes (0 = unlimited; a positive value must be ≥ `read_sub_batch_chunks` × slot bytes). |
+| `read_congestion_min_jobs` | no | `0` | Read-congestion cap: when at least this many readable load jobs are outstanding (parallel or queued sequential), a parallel job may keep only one active sub-batch so short/on-demand reads get a worker. `0` disables. Measured with `2` at `read_parallel_min_chunks=128` in the design doc / `TASK_REPORT.md` §13. |
+| `use_o_direct` | no | `null` | `null` probes the filesystem and prefers `O_DIRECT`; `false` forces buffered I/O. The actual mode is recorded as `io_mode` in the log, `native_ssd_config.json` and the `native_ssd_io_mode` config-info label. |
+| `slot_file` | no | `native_ssd.slots` | File name under `root_dir`, or an absolute path. |
+| `attention_backend` | no | — | Recorded in the layout snapshot/log for provenance (e.g. `FLASH_ATTN`). |
+| `min_reload_tokens` / `min_reload_chunks` | no | validated Qwen3-0.6B: `5120` tokens; otherwise `0` | Reload threshold: a contiguous reusable SSD prefix shorter than this is reported as `MISS` and recomputed instead of promoted. `0` disables the threshold. The Qwen3-0.6B default is the measured crossover with sequential SSD reads: 4K reload was no faster than recompute, 5K was ~15% faster at both 1 and 4 req/s, and 6K–8K benefited more; pass `0` to always reload on a hit. |
+| `max_reload_inflight_jobs` | no | `0` | Congestion fallback: when at least this many read jobs are unreclaimed, SSD reload falls back to recompute. `0` disables. |
+| `enable_kv_events` | no | `false` | Publish `BlockStored`/`BlockRemoved` KV events (medium `STORAGE`). Requires KV cache events to be enabled globally. |
+| `locality` | no | unspecified | `LOCAL` or `REMOTE`; added to this tier's KV events when set. |
+| `access_mode` | no | `readwrite` | `write` or `readwrite`; `read` is rejected because the tier preallocates and owns its slot file. |
+
+```bash
+vllm serve Qwen/Qwen3-0.6B \
+  --kv-transfer-config '{
+    "kv_connector": "OffloadingConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "spec_name": "TieringOffloadingSpec",
+      "cpu_bytes_to_use": 2147483648,
+      "block_size": 64,
+      "secondary_tiers": [{
+        "type": "native_ssd",
+        "root_dir": "/mnt/nvme/kv_cache",
+        "ssd_bytes_to_use": 8589934592,
+        "n_read_threads": 2,
+        "n_write_threads": 2,
+        "max_inflight_jobs": 64
+      }]
+    }
+  }'
+```
+
+At startup the tier validates the KV layout before handing byte spans to C++.
+For the validated Qwen3-0.6B configuration it requires BF16 KV, one KV group
+with 28 layers, one block per chunk, a single worker and the `LBNHC`/`LBHNC`
+page layout; the expected chunk size is
+`28 × 2 × 8 KV heads × 128 head_dim × 2 B × tokens_per_block` (7,340,032 B at
+64 tokens per block). Any other model passes structural checks only and logs a
+warning. The validated Qwen3 layout snapshot is logged and written to
+`<root_dir>/native_ssd_config.json` (model, dtype, layout, tokens per block,
+layer page bytes, chunk bytes, slot count, slot stride, I/O mode, thread
+counts). The slot file is locked exclusively (`flock`) and sized once with
+`fallocate` (when available) or `ftruncate`; a process restart starts with an
+empty in-memory index, so stale slot bytes are never visible as hits.
+
+The tier publishes `vllm:kv_offload_native_ssd_*` counters and gauges: read
+and write bytes, lookup hits/misses, evictions, queue rejections, I/O errors,
+failed jobs, duplicate writes, reload decisions and resident/capacity bytes.
+Its static facts (`native_ssd_io_mode`, `native_ssd_num_slots`,
+`native_ssd_slot_bytes`, `native_ssd_model`, `native_ssd_kv_layout`, reload
+thresholds, ...) appear on `vllm:kv_offload_config_info` for the tier series.
 
 ### Object Store
 

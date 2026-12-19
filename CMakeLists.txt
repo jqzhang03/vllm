@@ -156,13 +156,22 @@ define_extension_target(
 #
 # fs_io extension (pure CXX; must stay above the non-CUDA device branch
 # so CPU builds define the target before the early return).
-# GIL-releasing filesystem helpers for FileSystemTierManager.
+# GIL-releasing filesystem helpers for FileSystemTierManager plus the native
+# KV cache slot engine shared by the native_ssd tier and the native DRAM
+# primary-tier pool.
 #
 define_extension_target(
   fs_io_C
   DESTINATION vllm
   LANGUAGE CXX
-  SOURCES csrc/fs_io.cpp
+  SOURCES
+    csrc/fs_io.cpp
+    csrc/native_kv_cache.cpp
+    csrc/native_kv_cache_py.cpp
+    csrc/native_kv_dram.cpp
+    csrc/native_kv_dram_py.cpp
+    csrc/native_kv_copy.cpp
+    csrc/native_kv_copy_py.cpp
   USE_SABI 3.11
   WITH_SOABI)
 

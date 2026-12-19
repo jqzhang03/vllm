@@ -346,6 +346,10 @@ class cmake_build_ext(build_ext):
         except OSError as e:
             raise RuntimeError("Cannot find CMake executable") from e
 
+        persistent_build_dir = os.environ.get("VLLM_CMAKE_BUILD_DIR")
+        if persistent_build_dir:
+            self.build_temp = os.path.abspath(persistent_build_dir)
+
         # Create build directory if it does not exist.
         if not os.path.exists(self.build_temp):
             os.makedirs(self.build_temp)
@@ -362,14 +366,18 @@ class cmake_build_ext(build_ext):
 
         num_jobs, _ = self.compute_num_jobs()
 
-        build_args = [
-            "--build",
-            ".",
-            f"-j={num_jobs}",
-            *[f"--target={name}" for name in targets],
-        ]
-
-        subprocess.check_call(["cmake", *build_args], cwd=self.build_temp)
+        build_args = ["cmake", "--build", ".", f"-j={num_jobs}"]
+        if persistent_build_dir and "_deep_gemm_C" in targets:
+            # Check the standalone dependency build before compiling the CUDA grid.
+            subprocess.check_call(
+                [*build_args, "--target=_deep_gemm_C"], cwd=self.build_temp
+            )
+            targets.remove("_deep_gemm_C")
+        if targets:
+            subprocess.check_call(
+                [*build_args, *[f"--target={name}" for name in targets]],
+                cwd=self.build_temp,
+            )
 
         # Install the libraries
         for ext in self.extensions:

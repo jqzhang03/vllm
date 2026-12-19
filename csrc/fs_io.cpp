@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "native_kv_cache.h"
+#include "native_kv_copy.h"
+#include "native_kv_dram.h"
+
 #if defined(O_DIRECT)
 constexpr int kODirectFlag = O_DIRECT;
 #else
@@ -394,6 +398,18 @@ static struct PyModuleDef fs_io_C_module = {
     fs_io_C_methods,
 };
 
-PyMODINIT_FUNC PyInit_fs_io_C(void) { return PyModule_Create(&fs_io_C_module); }
+PyMODINIT_FUNC PyInit_fs_io_C(void) {
+  PyObject* module = PyModule_Create(&fs_io_C_module);
+  if (module == nullptr) {
+    return nullptr;
+  }
+  if (native_kv_cache_init_module(module) != 0 ||
+      native_kv_dram_init_module(module) != 0 ||
+      native_kv_copy_init_module(module) != 0) {
+    Py_DECREF(module);
+    return nullptr;
+  }
+  return module;
+}
 
 }  // extern "C"

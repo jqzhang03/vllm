@@ -1931,6 +1931,11 @@ class DeepseekV2ForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        from vllm.model_executor.offloader.moe.runtime import (
+            maybe_filter_expert_weights,
+        )
+
+        weights = maybe_filter_expert_weights(weights)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
 

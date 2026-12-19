@@ -52,6 +52,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.nvtx_trace import mark
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -59,6 +60,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentManager,
     SecondaryTierManager,
+    StoreOutcome,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
@@ -91,12 +93,62 @@ _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
 
 
+@dataclass(frozen=True, slots=True)
+class PrefetchConfig:
+    """Bounded queued-request SSD->DRAM prefetch policy (first version).
+
+    Disabled when ``max_requests <= 0``. All budgets are all-or-nothing for a
+    candidate's contiguous SSD prefix: insufficient budget defers prefetch.
+    """
+
+    max_requests: int = 0
+    max_chunks: int = 0
+    max_bytes: int = 0
+    max_inflight_jobs: int = 0
+    reserve_free_chunks: int = 0
+    timeout_s: float = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_requests > 0
+
+    def validate(self) -> None:
+        if self.max_requests < 0:
+            raise ValueError("prefetch_max_requests must be >= 0")
+        if self.enabled:
+            if self.max_chunks <= 0 or self.max_bytes <= 0:
+                raise ValueError(
+                    "prefetch_max_requests requires positive "
+                    "prefetch_max_chunks and prefetch_max_bytes"
+                )
+            if self.max_inflight_jobs <= 0:
+                raise ValueError(
+                    "prefetch_max_requests requires positive prefetch_max_inflight_jobs"
+                )
+        if self.reserve_free_chunks < 0:
+            raise ValueError("prefetch_reserve_free_chunks must be >= 0")
+        if self.timeout_s < 0:
+            raise ValueError("prefetch_timeout_s must be >= 0")
+
+
+@dataclass(slots=True)
+class _PrefetchEntry:
+    """One request's admitted prefetch run (keys not yet consumed/evicted)."""
+
+    req_id: str
+    keys: list[OffloadKey]
+    started_at: float
+
+
 @dataclass(slots=True)
 class PendingPromotion:
     """Accumulator for chunks awaiting submit_load() for one (tier, request)."""
 
     req_context: ReqContext
     keys: list[OffloadKey] = field(default_factory=list)
+    # True when this batch was admitted by bounded queued-request prefetch:
+    # its primary allocation must come from free DRAM slots only.
+    prefetch: bool = False
 
 
 @dataclass(slots=True)
@@ -153,6 +205,9 @@ class TieringTransferJob(TransferJob):
     A promotion job passes `alloc_fn` and materializes lazily, on the
     tier's first access, by claiming primary slots through it. A cascade
     job passes `chunk_ids` instead and is materialized at construction.
+    A demotion job (primary pressure to SSD) is also materialized at
+    construction; its chunk ids are primary slots reserved for eviction and
+    its completion commits or drops that reservation.
     `_keys_chunks is None` means the claim has not been materialized yet.
     """
 
@@ -164,14 +219,19 @@ class TieringTransferJob(TransferJob):
         is_promotion: bool,
         alloc_fn: PrimaryAllocFn | None = None,
         chunk_ids: np.ndarray | None = None,
+        is_demotion: bool = False,
     ):
         super().__init__(job_id, req_context, is_promotion=is_promotion)
+        self.is_demotion = is_demotion
         self.requested_keys = keys
         self._alloc_fn = alloc_fn
         self._is_alloc_failed = False
         self._is_cancelled = False
         self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
 
+        assert not (is_promotion and is_demotion), (
+            "A job cannot be both a promotion and a demotion"
+        )
         if is_promotion:
             assert alloc_fn is not None and chunk_ids is None, (
                 "Promotion jobs materialize lazily"
@@ -431,6 +491,8 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        ssd_write_policy: str = "eager",
+        prefetch_config: PrefetchConfig | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -444,6 +506,16 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            ssd_write_policy: When secondary-tier writes happen for a store.
+                "eager" (default) cascades every completed primary store.
+                "on_eviction" writes a chunk only when primary allocation
+                pressure evicts it; requires the native DRAM primary and
+                exactly one native_ssd secondary tier.
+            prefetch_config: Bounded queued-request SSD->DRAM prefetch policy.
+                Disabled by default; when enabled it requires the native DRAM
+                primary with one native_ssd tier. Prefetch allocates free DRAM
+                slots only (never evicts), so it is valid under both eager and
+                on_eviction write policies.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -452,6 +524,43 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+        if ssd_write_policy not in ("eager", "on_eviction"):
+            raise ValueError(
+                "ssd_write_policy must be 'eager' or 'on_eviction'; "
+                f"got {ssd_write_policy!r}"
+            )
+        if ssd_write_policy == "on_eviction":
+            if (
+                len(self.secondary_tiers) != 1
+                or self.secondary_tiers[0].tier_type != "native_ssd"
+            ):
+                raise ValueError(
+                    "ssd_write_policy='on_eviction' supports exactly one "
+                    "native_ssd secondary tier"
+                )
+            if not hasattr(primary_tier, "prepare_store_deferred"):
+                raise ValueError(
+                    "ssd_write_policy='on_eviction' requires the native C++ "
+                    "DRAM primary tier"
+                )
+        self._ssd_write_policy = ssd_write_policy
+        self._prefetch_cfg = prefetch_config or PrefetchConfig()
+        self._prefetch_cfg.validate()
+        if self._prefetch_cfg.enabled and (
+            len(self.secondary_tiers) != 1
+            or self.secondary_tiers[0].tier_type != "native_ssd"
+            or not hasattr(primary_tier, "prepare_write_free")
+        ):
+            raise ValueError(
+                "bounded prefetch requires the native DRAM primary tier and "
+                "exactly one native_ssd secondary tier"
+            )
+        # Slots held by in-flight demotions are capped at half the primary's
+        # slots (a non-empty pool keeps at least one so it can make progress).
+        num_primary_chunks = self.primary_tier._num_chunks
+        self._demotion_slot_cap = (
+            max(1, num_primary_chunks // 2) if num_primary_chunks > 0 else 0
+        )
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
@@ -466,6 +575,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotions_held = False
         primary_view = self.primary_tier.get_kv_memoryview()
         assert primary_view.strides is not None
+        self._chunk_size = int(primary_view.strides[0])
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
@@ -512,6 +622,19 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+
+        # Bounded queued-request prefetch bookkeeping (first version).
+        self._prefetch_entries: dict[str, _PrefetchEntry] = {}
+        self._prefetch_active_requests: set[str] = set()
+        # Keys admitted by prefetch and not yet consumed/evicted/cancelled.
+        self._prefetch_keys: set[OffloadKey] = set()
+        # Prefetch promotion jobs created at flush, active until completion.
+        self._prefetch_job_keys: dict[JobId, set[OffloadKey]] = {}
+        # Jobs for which a native cancel_load was requested.
+        self._prefetch_cancel_requested: set[JobId] = set()
+        # Keys an admitted prefix relies on as shared in-flight progress (owned
+        # by another admission or on-demand promotion), per consumer req_id.
+        self._prefetch_consumers: dict[str, set[OffloadKey]] = {}
 
     @override
     def on_workers_ready(self) -> None:
@@ -679,8 +802,10 @@ class TieringOffloadingManager(OffloadingManager):
         job_metadata = JobMetadata(transfer_job, tier_idx)
         self._jobs[transfer_job.job_id] = job_metadata
         if transfer_job.is_promotion:
-            state = self._req_state[transfer_job.req_context.req_id]
-            state.promotion_job_ids.add(transfer_job.job_id)
+            # A shared prefetch record can outlive its owner's request state.
+            state = self._req_state.get(transfer_job.req_context.req_id)
+            if state is not None:
+                state.promotion_job_ids.add(transfer_job.job_id)
         self._metrics.on_job_registered(job_metadata)
 
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
@@ -721,6 +846,12 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
         transfer_job = job_metadata.transfer_job
+        self._finish_prefetch_job(transfer_job, completed_job)
+        mark(
+            f"kv:dram_ready req={transfer_job.req_context.req_id} "
+            f"job={completed_job.job_id} success={completed_job.success} "
+            f"keys={len(completed_job.successful_keys or ())}"
+        )
 
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
@@ -826,6 +957,10 @@ class TieringOffloadingManager(OffloadingManager):
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
                     self._complete_promotion(job_metadata, completed_job)
+                elif transfer_job.is_demotion:
+                    # primary→secondary demotion completed: release the
+                    # primary slots retained for it.
+                    self._complete_demotion(job_metadata, completed_job)
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
@@ -849,6 +984,93 @@ class TieringOffloadingManager(OffloadingManager):
             self._metrics.on_deferred_release_done(
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )
+
+    def _complete_demotion(
+        self, job_metadata: JobMetadata, completed_job: JobResult
+    ) -> None:
+        """Release the primary slots a finished demotion retained, per key.
+
+        A newly published key commits its reservation and counts as a
+        completed write; a key covered by an already-READY copy or by another
+        job's in-flight write commits as reclaimed (no new bytes); a failed
+        key drops its reservation.  Tiers that report no per-key outcomes keep
+        the whole-job success rule.
+        """
+        transfer_job = job_metadata.transfer_job
+        chunk_ids = [int(chunk_id) for chunk_id in transfer_job.chunk_ids]
+        tier_idx = job_metadata.tier_idx
+        tier = self.secondary_tiers[tier_idx]
+        outcomes = completed_job.store_outcomes
+        if outcomes is None:
+            if completed_job.success:
+                self.primary_tier.commit_evictions(chunk_ids)
+                self._metrics.on_demotion_completed(
+                    tier_idx,
+                    len(chunk_ids),
+                    completed_job.transfer_bytes or 0,
+                )
+            else:
+                self.primary_tier.drop_evictions(chunk_ids)
+                self._metrics.on_demotion_failed(tier_idx, len(chunk_ids))
+        else:
+            outcomes = tuple(StoreOutcome(outcome) for outcome in outcomes)
+            if len(outcomes) != len(chunk_ids):
+                raise ValueError(
+                    f"demotion job {completed_job.job_id} reported "
+                    f"{len(outcomes)} store outcomes for {len(chunk_ids)} chunks"
+                )
+            published: list[int] = []
+            reclaimed: list[int] = []
+            failed: list[int] = []
+            for chunk_id, outcome in zip(chunk_ids, outcomes, strict=True):
+                if outcome is StoreOutcome.PUBLISHED:
+                    published.append(chunk_id)
+                elif outcome in (
+                    StoreOutcome.REPLICA,
+                    StoreOutcome.INFLIGHT_DUPLICATE,
+                ):
+                    reclaimed.append(chunk_id)
+                elif outcome is StoreOutcome.FAILED:
+                    failed.append(chunk_id)
+                else:
+                    raise ValueError(
+                        f"unknown store outcome {outcome!r} for demotion job "
+                        f"{completed_job.job_id}"
+                    )
+            # Actual bytes must match the newly published keys exactly; a
+            # mismatch would mean committing reservations for bytes that were
+            # never written (or dropping reservations for bytes that were).
+            expected_bytes = len(published) * tier.block_size_bytes
+            if completed_job.transfer_bytes != expected_bytes:
+                raise ValueError(
+                    f"demotion job {completed_job.job_id} reports "
+                    f"{completed_job.transfer_bytes} transfer bytes but "
+                    f"{len(published)} published keys x {tier.block_size_bytes} "
+                    f"bytes = {expected_bytes}"
+                )
+            if completed_job.success != (not failed):
+                raise ValueError(
+                    f"demotion job {completed_job.job_id} success="
+                    f"{completed_job.success} disagrees with "
+                    f"{len(failed)} failed keys"
+                )
+            for chunk_id in published:
+                self.primary_tier.commit_evictions([chunk_id])
+            for chunk_id in reclaimed:
+                self.primary_tier.commit_evictions([chunk_id])
+            for chunk_id in failed:
+                self.primary_tier.drop_evictions([chunk_id])
+            if published:
+                self._metrics.on_demotion_completed(
+                    tier_idx, len(published), expected_bytes
+                )
+            if reclaimed:
+                self._metrics.on_demotion_reclaimed(tier_idx, len(reclaimed))
+            if failed:
+                self._metrics.on_demotion_failed(tier_idx, len(failed))
+        self._update_backpressure(
+            self.secondary_tiers[tier_idx], job_metadata, completed_job
+        )
 
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
@@ -946,11 +1168,15 @@ class TieringOffloadingManager(OffloadingManager):
             lookup_duration,
         )
         if primary_hit is LookupResult.HIT:
+            self._claim_prefetch_progress(req_context.req_id, key)
             if self.primary_tier.is_evictable(key):
                 assert state is not None
                 state.on_evictable_primary_hit(key)
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
+            # A pending primary write for a prefetched key (its promotion has
+            # materialized) is shared progress this request relies on.
+            self._claim_prefetch_progress(req_context.req_id, key)
             return LookupResult.HIT_PENDING
         if self._promotions_held:
             return LookupResult.MISS
@@ -1045,15 +1271,19 @@ class TieringOffloadingManager(OffloadingManager):
                 state.promotion_sources.pop(key, None)
                 state.plan_sources[key] = CacheHitSource.HOST
 
-        # Adopt fresh promotion provenance over prior plan sources; classify
-        # remaining new keys as host hits.
+        # Adopt fresh promotion provenance over prior plan sources. A key whose
+        # promotion was initiated by another request (queued prefetch) still
+        # carries its tier provenance, not a host hit; otherwise classify as host.
         for key in keys:
             source = state.promotion_sources.pop(key, None)
             if source is not None:
                 state.plan_sources[key] = source
             elif key not in state.plan_sources:
-                state.plan_sources[key] = CacheHitSource.HOST
+                state.plan_sources[key] = (
+                    self._promotion_source_for_key(key) or CacheHitSource.HOST
+                )
         state.promotion_sources.clear()
+        self._consume_prefetch_for_commit(req_id, keys)
         self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 
@@ -1122,8 +1352,36 @@ class TieringOffloadingManager(OffloadingManager):
         store_spec = primary_write_result.store_spec
         assert isinstance(store_spec, CPULoadStoreSpec)
 
+        self._note_prefetch_evictions(primary_write_result.evicted_keys)
         self._metrics.on_promotion_allocated(tier_idx, len(store_spec.chunk_ids))
         return primary_write_result.keys_to_store, store_spec.chunk_ids
+
+    @staticmethod
+    def _read_queue_capacity(tier: SecondaryTierManager) -> int:
+        """Tighter positive native read cap (hard and explicit); 0 = unlimited."""
+        caps = [
+            int(getattr(tier, "max_inflight_jobs", 0) or 0),
+            int(getattr(tier, "max_reload_inflight_jobs", 0) or 0),
+        ]
+        return min((cap for cap in caps if cap > 0), default=0)
+
+    @staticmethod
+    def _inflight_read_jobs(tier: SecondaryTierManager) -> int:
+        engine = getattr(tier, "engine", None)
+        return int(engine.stats()["inflight_read_jobs"]) if engine is not None else 0
+
+    def _read_queue_slot_available(self, tier_idx: int, req_id: str) -> bool:
+        """Whether a new read job for `req_id` fits the effective queue capacity."""
+        tier = self.secondary_tiers[tier_idx]
+        capacity = self._read_queue_capacity(tier)
+        if capacity <= 0:
+            return True
+        pending_by_ctx = self._pending_load_submissions.get(tier_idx, {})
+        # Keys joining this request's staged job add no new read job.
+        new_jobs = 0 if req_id in pending_by_ctx else 1
+        return (
+            self._inflight_read_jobs(tier) + len(pending_by_ctx) + new_jobs <= capacity
+        )
 
     def _initiate_promotion(
         self,
@@ -1156,9 +1414,16 @@ class TieringOffloadingManager(OffloadingManager):
         if self.primary_tier.is_invalidated(key):
             return False
         if key in self._inflight_promotion_keys:
+            self._claim_prefetch_progress(req_context.req_id, key)
             return True
 
         if req_context.req_id in self._promotion_failed_requests:
+            return False
+
+        # Admit at most the effective native read-queue capacity. Same-step
+        # staged jobs count, so an on-demand burst is refused here as congested
+        # instead of being submitted and rejected by the engine.
+        if not self._read_queue_slot_available(tier_idx, req_context.req_id):
             return False
 
         # Verify if the promotion would exceed budget.
@@ -1180,8 +1445,432 @@ class TieringOffloadingManager(OffloadingManager):
             )
         entry = tier_pending[ctx_id]
         entry.keys.append(key)
+        mark(
+            f"kv:promotion_initiate req={req_context.req_id} "
+            f"pos={req_context.get_offload_key_position(key)} "
+            f"pending={len(entry.keys)}"
+        )
         self._inflight_promotion_keys.add(key)
         return True
+
+    # ------------------------------------------------------------------
+    # Bounded queued-request SSD -> DRAM prefetch (first version)
+    # ------------------------------------------------------------------
+
+    @property
+    def prefetch_enabled(self) -> bool:
+        return self._prefetch_cfg.enabled
+
+    def prefetch_request(
+        self, req_context: ReqContext, keys: Sequence[OffloadKey]
+    ) -> int:
+        """Consider a queued request's ordered prefix for bounded prefetch.
+
+        Called by the connector scheduler for a request that is in the
+        scheduler queue but was not scheduled in this step. ``keys`` start at
+        the first chunk not covered by locally computed (GPU) tokens. Existing
+        primary hits and already in-flight promotions are skipped; the first
+        primary miss starts the contiguous SSD prefix that must then pass
+        reload admission and every prefetch budget as a whole. Nothing is
+        initiated when any budget is insufficient: the probe is simply retried
+        on a later step.
+
+        Returns the number of chunks admitted for this request (0 = deferred).
+        """
+        if not self._prefetch_cfg.enabled:
+            return 0
+        req_id = req_context.req_id
+        if (
+            req_id in self._prefetch_active_requests
+            or req_id in self._prefetch_entries
+            or req_id not in self._req_state
+        ):
+            return 0
+        key_list = list(dict.fromkeys(keys))
+        admitted = self._prefetch_admit(req_context, key_list) if key_list else 0
+        self._metrics.on_prefetch_probe(
+            admitted=admitted > 0,
+            chunks=admitted,
+            bytes=admitted * self._chunk_size,
+        )
+        return admitted
+
+    def _pending_load_state(self) -> tuple[set[OffloadKey], int]:
+        """Keys and prefetch-entry count of promotions staged but not submitted."""
+        keys: set[OffloadKey] = set()
+        prefetch_entries = 0
+        for by_ctx in self._pending_load_submissions.values():
+            for entry in by_ctx.values():
+                keys.update(entry.keys)
+                if entry.prefetch:
+                    prefetch_entries += 1
+        return keys, prefetch_entries
+
+    def _claim_prefetch_progress(self, req_id: str, key: OffloadKey) -> None:
+        """Record that `req_id` relies on prefetched progress it does not own."""
+        if key not in self._prefetch_keys:
+            return
+        entry = self._prefetch_entries.get(req_id)
+        if entry is not None and key in entry.keys:
+            return
+        self._prefetch_consumers.setdefault(req_id, set()).add(key)
+
+    def _prefetch_key_wanted(self, key: OffloadKey) -> bool:
+        """Whether any active admission, claim or committed plan needs `key`."""
+        if any(key in entry.keys for entry in self._prefetch_entries.values()):
+            return True
+        if any(key in claimed for claimed in self._prefetch_consumers.values()):
+            return True
+        return any(key in state.plan_sources for state in self._req_state.values())
+
+    def _drop_pending_prefetch_keys(
+        self, keys: Collection[OffloadKey]
+    ) -> set[OffloadKey]:
+        """Drop staged prefetch keys before submission; returns the dropped set."""
+        if not keys:
+            return set()
+        dropping = set(keys)
+        dropped: set[OffloadKey] = set()
+        for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
+            for req_id, entry in list(pending_by_ctx.items()):
+                if not entry.prefetch:
+                    continue
+                drop = [k for k in entry.keys if k in dropping]
+                if not drop:
+                    continue
+                entry.keys = [k for k in entry.keys if k not in dropping]
+                dropped.update(drop)
+                if not entry.keys:
+                    pending_by_ctx.pop(req_id, None)
+            if not pending_by_ctx:
+                self._pending_load_submissions.pop(tier_idx, None)
+        self._inflight_promotion_keys.difference_update(dropped)
+        return dropped
+
+    def _release_unwanted_prefetch_keys(self, keys: Collection[OffloadKey]) -> None:
+        """Settle prefetched keys that no active owner, claim or plan still needs.
+
+        Unsubmitted chunks are dropped before submission; an in-flight job is
+        cancelled through the tier only when every key it carries is unwanted
+        (a job with wanted or already-consumed keys must keep running). Keys
+        whose job cannot be cancelled count as unused.
+        """
+        settle = {
+            key
+            for key in keys
+            if key in self._prefetch_keys and not self._prefetch_key_wanted(key)
+        }
+        if not settle:
+            return
+        cancelled: set[OffloadKey] = set()
+        for job_id, job_keys in list(self._prefetch_job_keys.items()):
+            hit = job_keys & settle
+            if not hit or not job_keys <= settle:
+                continue
+            job_meta = self._jobs.get(job_id)
+            if job_meta is None:
+                continue
+            tier = self.secondary_tiers[job_meta.tier_idx]
+            cancel = getattr(tier, "cancel_load", None)
+            if cancel is not None and cancel(job_id):
+                self._prefetch_cancel_requested.add(job_id)
+                cancelled |= hit
+        self._drop_pending_prefetch_keys(settle - cancelled)
+        unowned = settle - cancelled
+        self._prefetch_keys.difference_update(settle)
+        for job_id, job_keys in list(self._prefetch_job_keys.items()):
+            remaining = job_keys - settle
+            if remaining != job_keys:
+                self._prefetch_job_keys[job_id] = remaining
+        if cancelled:
+            self._metrics.on_prefetch_cancelled(len(cancelled))
+        if unowned:
+            self._metrics.on_prefetch_unused(len(unowned))
+        for entry in list(self._prefetch_entries.values()):
+            entry.keys = [key for key in entry.keys if key in self._prefetch_keys]
+            if not entry.keys:
+                self._drop_prefetch_entry(entry.req_id)
+
+    def _prune_prefetch_pending(self) -> None:
+        """Drop staged prefetch keys whose last owner, claim or plan has gone."""
+        pending = {
+            key
+            for by_ctx in self._pending_load_submissions.values()
+            for entry in by_ctx.values()
+            if entry.prefetch
+            for key in entry.keys
+        }
+        stale = {key for key in pending if not self._prefetch_key_wanted(key)}
+        if not stale:
+            return
+        self._release_unwanted_prefetch_keys(stale)
+        self._drop_pending_prefetch_keys(stale)
+
+    def _prefetch_admit(self, req_context: ReqContext, keys: list[OffloadKey]) -> int:
+        cfg = self._prefetch_cfg
+        if len(self.secondary_tiers) != 1:
+            return 0
+        tier_idx = 0
+        tier = self.secondary_tiers[tier_idx]
+        probe_max = getattr(tier, "probe_prefetch_run", None)
+        if probe_max is None:
+            return 0
+        state = self._req_state[req_context.req_id]
+
+        # Chunks already resident in DRAM and promotions already in flight need
+        # no budget; the contiguous SSD probe starts at the first chunk that is
+        # neither.
+        shared: list[OffloadKey] = []
+        start = len(keys)
+        for i, key in enumerate(keys):
+            if key in self._inflight_promotion_keys:
+                shared.append(key)
+                continue  # shared in-flight progress
+            result = self.primary_tier.lookup(key, req_context)
+            if result is LookupResult.MISS:
+                start = i
+                break
+            if result is LookupResult.HIT and self.primary_tier.is_evictable(key):
+                state.on_evictable_primary_hit(key)
+            # HIT / HIT_PENDING: existing DRAM content is not prefetched again.
+        if start >= len(keys):
+            return 0
+
+        candidate = keys[start:]
+        try:
+            run, _reason = probe_max(candidate, req_context)
+        except Exception:  # pragma: no cover - a tier probe must not kill scheduling
+            logger.exception("Prefetch probe failed for request %s", req_context.req_id)
+            return 0
+        if run <= 0:
+            return 0
+        prefix = candidate[:run]
+
+        # Split the contiguous prefix into shared in-flight progress (already
+        # covered by another promotion job) and the unique new chunks this
+        # admission will actually read itself. Only the new chunks are budgeted
+        # and counted.
+        new_keys: list[OffloadKey] = []
+        for key in prefix:
+            if key in self._inflight_promotion_keys:
+                shared.append(key)
+            elif self.primary_tier.lookup(key, req_context) is LookupResult.MISS:
+                new_keys.append(key)
+            # Resident chunks inside the prefix (sparse primary hits) need no
+            # budget; they are already readable.
+        if not new_keys:
+            return 0
+        n = len(new_keys)
+        nbytes = n * self._chunk_size
+
+        # All-or-nothing budgets for the whole prefix's new unique chunks.
+        if len(self._prefetch_active_requests) >= cfg.max_requests:
+            return 0
+        if len(self._prefetch_keys) + n > cfg.max_chunks:
+            return 0
+        if (len(self._prefetch_keys) + n) * self._chunk_size > cfg.max_bytes:
+            return 0
+
+        # Promotions staged in this step are not submitted yet, but they will
+        # become jobs and DRAM allocations at flush. Count both so same-step
+        # arrivals cannot exceed the job budget or consume the free-slot reserve.
+        pending_keys, pending_prefetch_entries = self._pending_load_state()
+        tier_pending = self._pending_load_submissions.get(tier_idx, {})
+        if (
+            len(self._prefetch_job_keys) + pending_prefetch_entries
+            >= cfg.max_inflight_jobs
+        ):
+            return 0
+        # The native read queue is capped by both the hard job limit and the
+        # explicit reload limit (the tighter positive cap wins). Count jobs
+        # already submitted and every job staged this step (on-demand and
+        # prefetch), and leave at least one read slot for an on-demand reload.
+        capacity = self._read_queue_capacity(tier)
+        if capacity > 0 and (
+            self._inflight_read_jobs(tier) + len(tier_pending) + 1 >= capacity
+        ):
+            return 0
+        free_chunks = int(self.primary_tier.get_num_free_chunks())
+        if free_chunks - len(pending_keys) - n < cfg.reserve_free_chunks:
+            return 0
+        # Do not merge prefetch keys into an on-demand promotion batch already
+        # staged for this request in the same step (that batch may evict).
+        if req_context.req_id in tier_pending:
+            return 0
+
+        admitted_keys: list[OffloadKey] = []
+        for key in new_keys:
+            if not self._initiate_promotion(tier_idx, key, req_context):
+                # Roll back the prefixes queued so far: budget is all-or-nothing.
+                for done_key in admitted_keys:
+                    self._inflight_promotion_keys.discard(done_key)
+                    state.promotion_sources.pop(done_key, None)
+                pending = self._pending_load_submissions.get(tier_idx, {})
+                entry = pending.get(req_context.req_id)
+                if entry is not None:
+                    done = set(admitted_keys)
+                    entry.keys = [k for k in entry.keys if k not in done]
+                    if not entry.keys:
+                        pending.pop(req_context.req_id, None)
+                        if not pending:
+                            self._pending_load_submissions.pop(tier_idx, None)
+                return 0
+            admitted_keys.append(key)
+
+        entry = self._pending_load_submissions[tier_idx][req_context.req_id]
+        entry.prefetch = True
+        self._prefetch_entries[req_context.req_id] = _PrefetchEntry(
+            req_id=req_context.req_id,
+            keys=list(new_keys),
+            started_at=time.monotonic(),
+        )
+        self._prefetch_active_requests.add(req_context.req_id)
+        self._prefetch_keys.update(new_keys)
+        if shared:
+            self._prefetch_consumers.setdefault(req_context.req_id, set()).update(
+                shared
+            )
+        mark(
+            f"kv:prefetch_admit req={req_context.req_id} new={n} "
+            f"shared={len(shared)} skipped={start} bytes={nbytes}"
+        )
+        return n
+
+    def _prefetch_allocation(
+        self,
+        tier_idx: int,
+        offload_keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> tuple[list[OffloadKey], np.ndarray] | None:
+        """Primary allocation for a prefetch promotion: free slots only."""
+        prepare_free = getattr(self.primary_tier, "prepare_write_free", None)
+        primary_write_result = (
+            prepare_free(offload_keys, req_context)
+            if prepare_free is not None
+            else None
+        )
+        if primary_write_result is None:
+            self._metrics.on_promotion_allocation_failure()
+            return None
+        store_spec = primary_write_result.store_spec
+        assert isinstance(store_spec, CPULoadStoreSpec)
+        self._metrics.on_promotion_allocated(tier_idx, len(store_spec.chunk_ids))
+        self._note_prefetch_evictions(primary_write_result.evicted_keys)
+        return primary_write_result.keys_to_store, store_spec.chunk_ids
+
+    def _note_prefetch_evictions(self, keys: Iterable[OffloadKey]) -> None:
+        """Count prefetched-and-ready chunks evicted before any plan used them."""
+        evicted = [key for key in keys if key in self._prefetch_keys]
+        if not evicted:
+            return
+        evicted_set = set(evicted)
+        self._prefetch_keys.difference_update(evicted_set)
+        for entry in list(self._prefetch_entries.values()):
+            entry.keys = [k for k in entry.keys if k not in evicted_set]
+            if not entry.keys:
+                self._drop_prefetch_entry(entry.req_id)
+        self._metrics.on_prefetch_evicted(len(evicted_set))
+
+    def _drop_prefetch_entry(self, req_id: str) -> None:
+        self._prefetch_entries.pop(req_id, None)
+        self._prefetch_active_requests.discard(req_id)
+
+    def _finish_prefetch_job(
+        self, transfer_job: TieringTransferJob, completed_job: JobResult
+    ) -> None:
+        """Settle prefetch bookkeeping for one finished prefetch job."""
+        prefetched = self._prefetch_job_keys.pop(completed_job.job_id, None)
+        if not prefetched:
+            self._prefetch_cancel_requested.discard(completed_job.job_id)
+            return
+        if not transfer_job.is_materialized():
+            ok: set[OffloadKey] = set()
+        elif completed_job.success:
+            ok = set(transfer_job.keys)
+        else:
+            ok = set(completed_job.successful_keys or ())
+        active = prefetched & self._prefetch_keys
+        bad = active - ok
+        if bad:
+            self._prefetch_keys.difference_update(bad)
+            for entry in list(self._prefetch_entries.values()):
+                entry.keys = [k for k in entry.keys if k not in bad]
+                if not entry.keys:
+                    self._drop_prefetch_entry(entry.req_id)
+            if completed_job.job_id in self._prefetch_cancel_requested:
+                self._metrics.on_prefetch_cancelled(len(bad))
+            else:
+                self._metrics.on_prefetch_unused(len(bad))
+        self._prefetch_cancel_requested.discard(completed_job.job_id)
+
+    def _consume_prefetch_for_commit(
+        self, req_id: str, keys: Collection[OffloadKey]
+    ) -> None:
+        """Settle prefetch ownership when a committed plan adopts `keys`.
+
+        Committed prefetched chunks count as consumed. Keys of the owning
+        request that the (possibly shortened) plan does not use are counted as
+        unused only when no other owner, claim or committed plan still needs
+        them; shared chunks adopted by a different request are consumed the
+        same way.
+        """
+        used = {key for key in keys if key in self._prefetch_keys}
+        if used:
+            self._prefetch_keys.difference_update(used)
+            self._metrics.on_prefetch_consumed(len(used))
+            for entry in list(self._prefetch_entries.values()):
+                entry.keys = [k for k in entry.keys if k not in used]
+                if not entry.keys:
+                    self._drop_prefetch_entry(entry.req_id)
+        entry = self._prefetch_entries.get(req_id)
+        if entry is not None:
+            leftover = [k for k in entry.keys if k in self._prefetch_keys]
+            self._drop_prefetch_entry(req_id)
+            # Shared leftovers may still be claimed by another request.
+            self._release_unwanted_prefetch_keys(leftover)
+        # The plan now covers any shared keys this request relied on.
+        self._release_shared_claims(req_id)
+
+    def _release_shared_claims(self, req_id: str) -> None:
+        """Drop one consumer's shared-progress claims; settle released keys."""
+        claimed = self._prefetch_consumers.pop(req_id, None)
+        if not claimed:
+            return
+        self._release_unwanted_prefetch_keys(claimed)
+
+    def _cancel_prefetch_for_request(self, req_id: str) -> None:
+        """Release a finishing/timed-out request's prefetch ownership.
+
+        Pending records and in-flight jobs keep running while another active
+        admission, shared claim or committed plan still needs their keys;
+        chunks with no remaining holder settle as cancelled or unused.
+        """
+        self._release_shared_claims(req_id)
+        entry = self._prefetch_entries.pop(req_id, None)
+        self._prefetch_active_requests.discard(req_id)
+        if entry is not None:
+            self._release_unwanted_prefetch_keys(entry.keys)
+        # A shared pending record may outlive its admission entry; settle keys
+        # whose last holder has gone before they are submitted.
+        self._prune_prefetch_pending()
+
+    def _clear_prefetch_bookkeeping(self) -> None:
+        """Drop all prefetch ownership and budgets at reset/invalidation."""
+        self._prefetch_entries.clear()
+        self._prefetch_active_requests.clear()
+        self._prefetch_keys.clear()
+        self._prefetch_job_keys.clear()
+        self._prefetch_cancel_requested.clear()
+        self._prefetch_consumers.clear()
+
+    def _maybe_cancel_timed_out_prefetch(self) -> None:
+        timeout_s = self._prefetch_cfg.timeout_s
+        if timeout_s <= 0 or not self._prefetch_entries:
+            return
+        now = time.monotonic()
+        for req_id, entry in list(self._prefetch_entries.items()):
+            if now - entry.started_at > timeout_s:
+                self._cancel_prefetch_for_request(req_id)
 
     def _plans_containing(
         self, keys: Collection[OffloadKey]
@@ -1242,6 +1931,25 @@ class TieringOffloadingManager(OffloadingManager):
             return _SecondaryCopy(None, LookupResult.RETRY)
         return None
 
+    def _promotion_source_for_key(self, key: OffloadKey) -> CacheHitSource | None:
+        """Tier provenance of an in-flight promotion another request started."""
+        for job_meta in self._jobs.values():
+            transfer_job = job_meta.transfer_job
+            if (
+                transfer_job.is_promotion
+                and transfer_job.is_materialized()
+                and key in transfer_job.requested_keys
+            ):
+                return self.secondary_tiers[job_meta.tier_idx].cache_hit_source
+        if key in self._inflight_promotion_keys or key in self._prefetch_keys:
+            # Pending promotion / prefetched-ready key: attribute the tier hit
+            # source so shared or already-completed prefetch progress is disk.
+            for tier in self.secondary_tiers:
+                source = tier.cache_hit_source
+                if source is not None:
+                    return source
+        return None
+
     def _locate(
         self,
         key: OffloadKey,
@@ -1276,8 +1984,13 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
-            alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             for entry in pending_by_ctx.values():
+                alloc_fn = functools.partial(
+                    self._prefetch_allocation
+                    if entry.prefetch
+                    else self._promotion_allocation,
+                    tier_idx,
+                )
                 job_id = self._next_job_id()
                 job_metadata = TieringTransferJob(
                     is_promotion=True,
@@ -1287,6 +2000,15 @@ class TieringOffloadingManager(OffloadingManager):
                     alloc_fn=alloc_fn,
                 )
                 self._register_job(job_metadata, tier_idx)
+                if entry.prefetch:
+                    self._prefetch_job_keys[job_id] = {
+                        k for k in entry.keys if k in self._prefetch_keys
+                    }
+                mark(
+                    f"kv:promotion_submit req={entry.req_context.req_id} "
+                    f"job={job_id} keys={len(entry.keys)} "
+                    f"prefetch={int(entry.prefetch)}"
+                )
                 tier.submit_load(job_metadata)
 
         self._pending_load_submissions.clear()
@@ -1378,6 +2100,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
 
+        if self._ssd_write_policy == "on_eviction":
+            return self._prepare_store_on_eviction(
+                keys, req_context, state, trigger=trigger, drain=drain
+            )
+
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
@@ -1389,6 +2116,7 @@ class TieringOffloadingManager(OffloadingManager):
         if primary_result is None:
             return None
 
+        self._note_prefetch_evictions(primary_result.evicted_keys)
         if primary_result.keys_to_store:
             state.pending_primary_stores += 1
 
@@ -1406,6 +2134,100 @@ class TieringOffloadingManager(OffloadingManager):
                 )
 
         return primary_result
+
+    def _prepare_store_on_eviction(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        state: RequestState,
+        *,
+        trigger: StoreTrigger,
+        drain: bool,
+    ) -> PrepareStoreOutput | None:
+        """Prepare a store when SSD writes happen on primary eviction pressure.
+
+        Allocation only uses free slots; the part that does not fit is retried
+        by the connector.  A capacity shortfall retains LRU victims in the
+        primary and demotes them asynchronously, so the retried offer finds
+        their slots on a later step.  A hand-off offer is not repeated, so it
+        never starts demotions.
+        """
+        deferred = self.primary_tier.prepare_store_deferred(
+            keys, req_context, drain=drain
+        )
+        if deferred is None:
+            return None
+        result = deferred.output
+        if deferred.capacity_shortfall > 0 and trigger is StoreTrigger.ON_COMPUTE:
+            result.evicted_keys.extend(
+                self._start_demotions(
+                    keys,
+                    req_context,
+                    drain=drain,
+                    capacity_shortfall=deferred.capacity_shortfall,
+                )
+            )
+        self._note_prefetch_evictions(result.evicted_keys)
+        if result.keys_to_store:
+            state.pending_primary_stores += 1
+        return result
+
+    def _start_demotions(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool,
+        capacity_shortfall: int,
+    ) -> list[OffloadKey]:
+        """Retain LRU victims for a shortfall and demote them asynchronously.
+
+        At most half the primary's slots are held by in-flight demotions.
+        Slots already reserved count as future free capacity, so retrying an
+        offer while its demotion is in flight does not evict more victims.
+        A victim whose SSD copy is already published is reclaimed directly;
+        others are submitted as one demotion job, or dropped when the tier
+        cannot accept a write.  Returns every victim key in LRU order.
+        """
+        tier_idx = 0
+        tier = self.secondary_tiers[tier_idx]
+        reserved = self.primary_tier.num_reserved_evictions
+        budget = self._demotion_slot_cap - reserved
+        needed = capacity_shortfall - reserved
+        if budget <= 0 or needed <= 0:
+            return []
+        victims = self.primary_tier.reserve_evictions(
+            keys, req_context, drain=drain, max_count=min(needed, budget)
+        )
+        if not victims:
+            return []
+
+        published = tier.probe_published([victim.key for victim in victims])
+        to_demote = []
+        for victim, is_published in zip(victims, published, strict=True):
+            if is_published:
+                self.primary_tier.commit_evictions([victim.chunk_id])
+                self._metrics.on_demotion_reclaimed(tier_idx, 1)
+            else:
+                to_demote.append(victim)
+
+        if to_demote and self._should_store_to_tier(tier, len(to_demote)):
+            job = TieringTransferJob(
+                job_id=self._next_job_id(),
+                req_context=req_context,
+                keys=[victim.key for victim in to_demote],
+                is_promotion=False,
+                chunk_ids=np.array([victim.chunk_id for victim in to_demote]),
+                is_demotion=True,
+            )
+            self._register_job(job, tier_idx)
+            self._metrics.on_demotion_submitted(tier_idx, len(to_demote))
+            tier.submit_store(job)
+        elif to_demote:
+            self.primary_tier.drop_evictions([victim.chunk_id for victim in to_demote])
+            self._metrics.on_demotion_dropped(tier_idx, len(to_demote))
+
+        return [victim.key for victim in victims]
 
     def _cascade_existing_chunks_to_request_level_tiers(
         self,
@@ -1506,7 +2328,9 @@ class TieringOffloadingManager(OffloadingManager):
             # Invalidated keys were dropped instead of stored.
             dropped = set(dropped_keys)
             keys = [key for key in keys if key not in dropped]
-        if success and keys:
+        # Under on_eviction only the primary copy is published here; SSD writes
+        # start from primary eviction pressure in prepare_store().
+        if success and keys and self._ssd_write_policy == "eager":
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             for tier_idx, tier in enumerate(self.secondary_tiers):
@@ -1646,24 +2470,31 @@ class TieringOffloadingManager(OffloadingManager):
     def _cancel_request_promotions(self, req_id: str) -> None:
         """Stop a finished request's promotions before they materialize.
 
-        Drops queued (not yet submitted) promotions and cancels
-        unmaterialized in-flight promotion jobs.
+        Drops queued (not yet submitted) on-demand promotions and cancels
+        unmaterialized in-flight on-demand promotion jobs. Prefetch progress is
+        released through the shared-aware settlement in
+        ``_cancel_prefetch_for_request``: pending records and in-flight jobs
+        another request still claims or plans are kept.
         """
-        cancelled_keys: set[OffloadKey] = set()
-        # Drop pending submissions for the request.
+        # Shared-progress claims go first; the request no longer relies on keys
+        # other admissions are promoting (orphans are released).
+        self._release_shared_claims(req_id)
+        # Drop pending on-demand submissions for the request. Prefetch records
+        # stay for remaining holders and are settled by the release below.
         for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
-            entry = pending_by_ctx.pop(req_id, None)
-            if entry is not None:
-                cancelled_keys.update(entry.keys)
+            entry = pending_by_ctx.get(req_id)
+            if entry is not None and not entry.prefetch:
+                del pending_by_ctx[req_id]
+                self._inflight_promotion_keys.difference_update(entry.keys)
             if not pending_by_ctx:
                 del self._pending_load_submissions[tier_idx]
-        self._inflight_promotion_keys.difference_update(cancelled_keys)
 
         # Cancel submitted promotions, that are still unmaterialized
         # for the request.
         state = self._req_state[req_id]
         for job_id in state.promotion_job_ids:
             self._maybe_cancel_promotion(job_id)
+        self._cancel_prefetch_for_request(req_id)
 
     def _maybe_finalize_request(
         self,
@@ -1688,6 +2519,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
+        if self._prefetch_entries.get(req_id) is not None:
+            self._cancel_prefetch_for_request(req_id)
         del self._req_state[req_id]
         self._promotion_failed_requests.discard(req_id)
 
@@ -1744,6 +2577,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             self._unpin(req_state, list(req_state.commit_pins))
         self._flush_pending_promotions()
+        self._maybe_cancel_timed_out_prefetch()
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         # The demand budget is per step: a request's next lookup walk starts
         # from the primary tier's availability at that time.
@@ -1835,6 +2669,10 @@ class TieringOffloadingManager(OffloadingManager):
         assert not self._deferred_releases, (
             "drain_jobs() returned with deferred releases still pending"
         )
+        if self._ssd_write_policy == "on_eviction":
+            assert self.primary_tier.num_reserved_evictions == 0, (
+                "drain_jobs() returned with reserved evictions still pending"
+            )
 
         # _inflight_promotion_keys are updated as soon as promotions are initiated.
         # Work in _pending_load_submissions are never submitted (cleared below).
@@ -1849,6 +2687,7 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._clear_prefetch_bookkeeping()
         for state in self._req_state.values():
             state.promotion_sources.clear()
             state.plan_sources.clear()
@@ -1879,6 +2718,33 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotions_held = bool(self.secondary_tiers)
 
     @override
+    def invalidate_persistent_cache(self) -> None:
+        """Drop data that secondary tiers keep across reset_cache().
+
+        Called after a weight update was committed, following reset_cache():
+        the primary tier is already empty and promotions are held until the
+        reset fence is flushed. Drain and consume any remaining tier jobs
+        first, so no completion can republish a key after its tier index is
+        cleared. Active request state is retained; a tier clears its own
+        per-request decisions (such as cached reload decisions) in the hook.
+        """
+        for tier in self.secondary_tiers:
+            tier.drain_jobs()
+        self._process_finished_jobs()
+        assert not self._jobs
+        assert not self._deferred_releases, (
+            "drain_jobs() returned with deferred releases still pending"
+        )
+        if self._ssd_write_policy == "on_eviction":
+            assert self.primary_tier.num_reserved_evictions == 0, (
+                "drain_jobs() returned with reserved evictions still pending"
+            )
+        self._clear_prefetch_bookkeeping()
+        for tier in self.secondary_tiers:
+            tier.invalidate_persistent_cache()
+        self._processed_jobs_this_step = False
+
+    @override
     def on_reset_flushed(self) -> None:
         self._promotions_held = False
 
@@ -1889,7 +2755,12 @@ class TieringOffloadingManager(OffloadingManager):
             stats = None
 
         self._metrics.record_backpressure(self.secondary_tiers)
-        metrics_stats = self._metrics.take_stats()
+        demotion_reserved = (
+            self.primary_tier.num_reserved_evictions
+            if self._ssd_write_policy == "on_eviction"
+            else None
+        )
+        metrics_stats = self._metrics.take_stats(demotion_reserved)
         if metrics_stats is not None:
             if stats is None:
                 stats = metrics_stats
@@ -1918,6 +2789,9 @@ class TieringOffloadingManager(OffloadingManager):
         (primary_info,) = self.primary_tier.config_info()
         primary_tier_info = dict(primary_info)
         primary_tier_info[TIER_LABEL] = self._metrics.primary_tier_label[0]
+        if self._ssd_write_policy != "eager":
+            primary_tier_info["ssd_write_policy"] = self._ssd_write_policy
+            primary_tier_info["ssd_demotion_slot_cap"] = self._demotion_slot_cap
         tier_infos = [primary_tier_info]
 
         for tier in self.secondary_tiers:

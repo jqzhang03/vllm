@@ -24,8 +24,11 @@ from vllm.v1.kv_offload.cpu import worker as worker_module
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    REGION_SEGMENTS,
     SharedOffloadRegion,
     _wait_for_file_size,
+    cleanup_engine_region_files,
+    engine_region_paths,
 )
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -1788,3 +1791,102 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+# ---------------------------------------------------------------------------
+# Engine-id region cleanup (after an ungraceful EngineCore/worker exit)
+# ---------------------------------------------------------------------------
+
+
+def test_engine_region_paths_are_exact_to_the_engine_id(tmp_path, iid):
+    """Only the base file and numbered segments of this exact engine id."""
+    paths = engine_region_paths(iid, shm_path=str(tmp_path))
+    base = os.path.join(str(tmp_path), f"vllm_offload_{iid}.mmap")
+
+    assert paths == [base, *(f"{base}.{i}" for i in range(1, REGION_SEGMENTS))]
+    assert set(paths).isdisjoint(
+        engine_region_paths(f"{iid}_dp0", shm_path=str(tmp_path))
+    )
+    assert set(paths).isdisjoint(
+        engine_region_paths(f"{iid}-other", shm_path=str(tmp_path))
+    )
+
+
+@pytest.mark.parametrize("engine_id", ["", ".", "..", "a/b"])
+def test_engine_region_paths_rejects_invalid_engine_ids(tmp_path, engine_id):
+    with pytest.raises(ValueError, match="Invalid offload engine_id"):
+        engine_region_paths(engine_id, shm_path=str(tmp_path))
+    with pytest.raises(ValueError, match="Invalid offload engine_id"):
+        cleanup_engine_region_files(engine_id, shm_path=str(tmp_path))
+
+
+def test_cleanup_engine_region_files_removes_a_dead_regions_files(
+    tmp_path, iid, monkeypatch
+):
+    """A region whose creator died without cleanup is reclaimed file by file."""
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    path = os.path.join(str(tmp_path), f"vllm_offload_{iid}.mmap")
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=3,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=3,
+        mmap_path=path,
+    )
+    views = region._segments
+    created = [p for p, _, _ in views]
+    t = region.create_next_worker_view(PAGE_SIZE)
+    t[:, :] = 7
+    del t
+    # Simulate a process that died before its creator cleanup could unlink:
+    # close the mapping/fd without removing the names.
+    region._creator = False
+    region.cleanup()
+    assert all(os.path.exists(p) for p in created)
+
+    unrelated = [
+        os.path.join(str(tmp_path), f"vllm_offload_{iid}-other.mmap"),
+        f"{path}.extra",
+        f"{path}.{REGION_SEGMENTS}",
+    ]
+    for file_path in unrelated:
+        with open(file_path, "wb") as f:
+            f.write(b"keep")
+
+    assert cleanup_engine_region_files(iid, shm_path=str(tmp_path)) == created
+    assert not any(os.path.exists(p) for p in created)
+    assert all(os.path.exists(p) for p in unrelated)
+    assert cleanup_engine_region_files(iid, shm_path=str(tmp_path)) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+def test_cleanup_engine_region_files_leaves_another_engine_mapping_writable(iid):
+    """Reclaiming one engine's files must not disturb a sibling instance."""
+    other_id = f"{iid}_dp0"
+    region_a = _make_region(iid, num_chunks=2)
+    region_b = _make_region(other_id, num_chunks=2)
+    try:
+        t_b = region_b.create_next_worker_view(PAGE_SIZE)
+        t_b[:, :] = 11
+        assert (t_b == 11).all()
+        paths_a = [path for path, _, _ in region_a._segments]
+        paths_b = [path for path, _, _ in region_b._segments]
+        assert all(os.path.exists(path) for path in paths_a)
+        assert all(os.path.exists(path) for path in paths_b)
+
+        removed = cleanup_engine_region_files(iid)
+
+        assert removed == paths_a
+        assert not any(os.path.exists(path) for path in paths_a)
+        assert all(os.path.exists(path) for path in paths_b)
+        # The other instance keeps its live mapping and can keep using it.
+        t_b[:, :] = 22
+        assert (t_b == 22).all()
+        assert region_b.mmap_obj is not None
+        assert memoryview(region_b.mmap_obj)[:PAGE_SIZE] == bytes([22]) * PAGE_SIZE
+        del t_b
+    finally:
+        region_a.cleanup()
+        region_b.cleanup()

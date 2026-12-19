@@ -11,6 +11,7 @@ from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering import metrics as tiering_metrics
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    StoreOutcome,
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -233,9 +234,132 @@ def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
     assert stats is not None
     values = stats.data["data"]
     label = ("1:fs",)
-    assert values[TieringOffloadingMetrics.READ_BYTES][label] == 32
+    # READ_BYTES is the actual I/O (all three chunks reached the tier); only the
+    # contiguous reusable prefix is shorter (keys[0], keys[2]).
+    assert values[TieringOffloadingMetrics.READ_BYTES][label] == 48
+    assert values[TieringOffloadingMetrics.READ_REUSABLE_BYTES][label] == 32
     assert values[TieringOffloadingMetrics.READ_TIME][label] == 0.5
     assert values[TieringOffloadingMetrics.PROMOTION_JOB_FAILURES][label] == 1
+    tracker.assert_idle()
+
+
+def test_tiering_metrics_tracker_does_not_estimate_unknown_partial_read_bytes():
+    """A partial read without reported bytes is not estimated from the prefix."""
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    keys = to_keys(range(3))
+    job = JobMetadata(
+        create_promotion_job(0, keys, [0, 1, 2], tracker=tracker, tier_idx=0), 0
+    )
+    tracker.on_job_registered(job)
+    job.transfer_job.materialize()
+    tracker.on_job_finished(
+        job,
+        JobResult(
+            job_id=0,
+            success=False,
+            successful_keys=(keys[0], keys[1]),
+            transfer_time=0.5,
+            wait_time=0.0,
+        ),
+    )
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    label = ("1:fs",)
+    assert values[TieringOffloadingMetrics.READ_BYTES][label] == 0
+    assert values[TieringOffloadingMetrics.READ_REUSABLE_BYTES][label] == 32
+    assert values[TieringOffloadingMetrics.READ_TIME][label] == 0.5
+    assert values[TieringOffloadingMetrics.PROMOTION_JOB_FAILURES][label] == 1
+    tracker.assert_idle()
+
+
+def test_tiering_metrics_tracker_counts_partial_store_failure_bytes_and_time():
+    """A store that published a prefix before failing still moved real bytes."""
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    keys = to_keys(range(3))
+    job = JobMetadata(create_cascade_job(0, keys, [0, 1, 2]), 0)
+    tracker.on_job_registered(job)
+    job.transfer_job.materialize()
+    tracker.on_job_finished(
+        job,
+        JobResult(
+            job_id=0,
+            success=False,
+            transfer_bytes=32,
+            transfer_time=0.4,
+            wait_time=0.0,
+            store_outcomes=(
+                StoreOutcome.PUBLISHED,
+                StoreOutcome.PUBLISHED,
+                StoreOutcome.FAILED,
+            ),
+        ),
+    )
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    label = ("1:fs",)
+    assert values[TieringOffloadingMetrics.WRITE_BYTES][label] == 32
+    assert values[TieringOffloadingMetrics.WRITE_TIME][label] == pytest.approx(0.4)
+    assert values[TieringOffloadingMetrics.CASCADE_JOB_FAILURES][label] == 1
+    assert TieringOffloadingMetrics.PROMOTION_JOB_FAILURES not in values
+    assert TieringOffloadingMetrics.READ_REUSABLE_BYTES not in values
+    tracker.assert_idle()
+
+
+def test_tiering_metrics_tracker_separates_dedupe_wait_from_write_io_time():
+    """Deduplicated stores report wait time, not write I/O time, and zero bytes."""
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    keys = to_keys(range(2))
+    published = JobMetadata(create_cascade_job(0, [keys[0]], [0]), 0)
+    duplicate = JobMetadata(create_cascade_job(1, [keys[1]], [1]), 0)
+    for job in (published, duplicate):
+        tracker.on_job_registered(job)
+        job.transfer_job.materialize()
+    tracker.on_job_finished(
+        published,
+        JobResult(
+            job_id=0,
+            success=True,
+            transfer_bytes=16,
+            transfer_time=0.2,
+            wait_time=0.0,
+            store_outcomes=(StoreOutcome.PUBLISHED,),
+        ),
+    )
+    tracker.on_job_finished(
+        duplicate,
+        JobResult(
+            job_id=1,
+            success=True,
+            transfer_bytes=0,
+            transfer_time=0.0,
+            wait_time=0.3,
+            store_outcomes=(StoreOutcome.INFLIGHT_DUPLICATE,),
+        ),
+    )
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    label = ("1:fs",)
+    assert values[TieringOffloadingMetrics.WRITE_BYTES][label] == 16
+    assert values[TieringOffloadingMetrics.WRITE_TIME][label] == pytest.approx(0.2)
+    assert values[TieringOffloadingMetrics.WRITE_WAIT_TIME][label] == pytest.approx(0.3)
     tracker.assert_idle()
 
 

@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from functools import partial
 from inspect import isclass, signature
 from logging import DEBUG
@@ -136,8 +136,36 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
+class WeightUpdateState(StrEnum):
+    """Progress of the weight commit and the cache cleanup that follows it.
+
+    The engine is protected (scheduling paused, steps skipped) from before the
+    worker commit until cleanup, version publication and resume complete.
+    Cleanup recovery resumes from the stage that failed; an uncertain worker
+    commit requires a restart.
+    """
+
+    IDLE = "idle"
+    COMMITTING = "committing"
+    CACHE_RESET = "cache_reset"
+    PERSISTENT_INVALIDATION = "persistent_invalidation"
+    UNCERTAIN = "uncertain"
+
+
+def _is_weight_update_protected(engine: "EngineCore") -> bool:
+    # Tolerate lightweight engine fakes that bypass __init__ (or MagicMock
+    # stand-ins) by treating a non-enum state as idle.
+    state = getattr(engine, "_weight_update_state", WeightUpdateState.IDLE)
+    return isinstance(state, WeightUpdateState) and state != WeightUpdateState.IDLE
+
+
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    # Defaults until __init__; let bare EngineCoreProc test doubles observe IDLE.
+    _weight_update_state: WeightUpdateState = WeightUpdateState.IDLE
+    _weight_update_pending_version: str | None = None
+    _weight_update_restore_pause_state: PauseState | None = None
 
     def __init__(
         self,
@@ -170,6 +198,9 @@ class EngineCore:
         self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
+        self._weight_update_state = WeightUpdateState.IDLE
+        self._weight_update_pending_version = None
+        self._weight_update_restore_pause_state = None
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -716,6 +747,8 @@ class EngineCore:
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
         """
+        if _is_weight_update_protected(self):
+            return {}, False
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
@@ -798,7 +831,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if (
+            self.deferred_step is None
+            and not _is_weight_update_protected(self)
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -1083,6 +1120,8 @@ class EngineCore:
             raise ValueError(f"Invalid pause mode: {mode}")
         if mode == "wait":
             raise ValueError("'wait' mode can't be used in inproc-engine mode")
+        if _is_weight_update_protected(self):
+            raise RuntimeError(self._weight_update_protection_error("pause scheduling"))
 
         if mode == "abort":
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
@@ -1104,6 +1143,10 @@ class EngineCore:
 
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
+        if _is_weight_update_protected(self):
+            raise RuntimeError(
+                self._weight_update_protection_error("resume scheduling")
+            )
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot resume scheduling while the checkpoint state is "
@@ -1192,6 +1235,10 @@ class EngineCore:
             Whether all executor memory is resident again (fully awake).
 
         """
+        if _is_weight_update_protected(self):
+            raise RuntimeError(
+                self._weight_update_protection_error("wake up the engine")
+            )
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
@@ -1218,6 +1265,10 @@ class EngineCore:
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
+        if _is_weight_update_protected(self):
+            raise RuntimeError(
+                self._weight_update_protection_error("release KV cache memory")
+            )
         if not (
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
@@ -1249,8 +1300,10 @@ class EngineCore:
         """Whether the engine can accept and process new requests: it is not
         paused (including for a checkpoint) or asleep, and no weight update has
         left the weights incomplete."""
-        return not self.is_sleeping() and not any(
-            self.collective_rpc("has_incomplete_weight_update")
+        return (
+            not self.is_sleeping()
+            and not _is_weight_update_protected(self)
+            and not any(self.collective_rpc("has_incomplete_weight_update"))
         )
 
     def execute_dummy_batch(self):
@@ -1289,6 +1342,112 @@ class EngineCore:
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Commit updated weights and drop KV caches computed from old ones.
+
+        Scheduling is paused and protected before the worker commit. After the
+        commit succeeds, the GPU/DRAM caches and persistent connector indexes
+        are cleared, the version (if given) is published and scheduling is
+        restored. A cleanup failure leaves the engine protected without
+        publishing the version; ``recover_weight_update_cleanup`` retries the
+        remaining cleanup. An uncertain worker commit requires a restart.
+        """
+        state = self._weight_update_state
+        if state == WeightUpdateState.UNCERTAIN:
+            raise RuntimeError(
+                "The worker commit of the previous weight update is uncertain; "
+                "restart the engine to recover."
+            )
+        if state != WeightUpdateState.IDLE:
+            raise RuntimeError(
+                "The previous weight update still has unfinished cache cleanup; "
+                "call recover_weight_update_cleanup() first."
+            )
+
+        previous_pause_state = self.scheduler.pause_state
+        self.scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        self._weight_update_pending_version = weight_version
+        self._weight_update_restore_pause_state = previous_pause_state
+        self._weight_update_state = WeightUpdateState.COMMITTING
+        try:
+            self.collective_rpc("finish_weight_update")
+        except BaseException:
+            # The workers may have partially committed, so retrying the
+            # commit could mix two sets of weights.
+            self._weight_update_state = WeightUpdateState.UNCERTAIN
+            raise
+        self._weight_update_state = WeightUpdateState.CACHE_RESET
+        self._run_weight_update_cleanup()
+
+    def recover_weight_update_cleanup(self) -> None:
+        """Retry the incomplete cache cleanup of the last weight commit.
+
+        Only the cleanup stage that did not complete is retried; the worker
+        commit is never repeated. The version is published and scheduling
+        restored once cleanup succeeds. Recovering a clean engine is a no-op.
+        An uncertain worker commit is refused: restart the engine instead.
+        """
+        state = self._weight_update_state
+        if state == WeightUpdateState.IDLE:
+            return
+        if state == WeightUpdateState.UNCERTAIN:
+            raise RuntimeError(
+                "Cannot recover weight update cleanup: the worker commit "
+                "outcome is uncertain; restart the engine."
+            )
+        if state == WeightUpdateState.COMMITTING:
+            raise RuntimeError(
+                "Cannot recover weight update cleanup while the worker commit "
+                "is still in progress."
+            )
+        self._run_weight_update_cleanup()
+
+    def _run_weight_update_cleanup(self) -> None:
+        if self._weight_update_state == WeightUpdateState.CACHE_RESET:
+            if not self.reset_prefix_cache(
+                reset_running_requests=True, reset_connector=True
+            ):
+                raise RuntimeError(
+                    "Failed to reset the KV cache after a weight update."
+                )
+            self._weight_update_state = WeightUpdateState.PERSISTENT_INVALIDATION
+        if self._weight_update_state == WeightUpdateState.PERSISTENT_INVALIDATION:
+            connector = self.scheduler.get_kv_connector()
+            if connector is not None:
+                connector.invalidate_persistent_cache()
+            weight_version = self._weight_update_pending_version
+            if weight_version is not None:
+                self.set_weight_version(weight_version)
+            self._exit_weight_update_protection()
+
+    def _exit_weight_update_protection(self) -> None:
+        restore_pause_state = self._weight_update_restore_pause_state
+        self._weight_update_pending_version = None
+        self._weight_update_restore_pause_state = None
+        self._weight_update_state = WeightUpdateState.IDLE
+        if (
+            restore_pause_state is not None
+            and self.scheduler.pause_state != restore_pause_state
+        ):
+            self.scheduler.set_pause_state(restore_pause_state)
+
+    def is_weight_update_protected(self) -> bool:
+        """Whether a weight commit or its unfinished cache cleanup protects
+        the engine from scheduling."""
+        return _is_weight_update_protected(self)
+
+    def _weight_update_protection_error(self, action: str) -> str:
+        if self._weight_update_state == WeightUpdateState.UNCERTAIN:
+            return (
+                f"Cannot {action}: the worker commit of the last weight update "
+                "is uncertain; restart the engine to recover."
+            )
+        return (
+            f"Cannot {action}: a weight update is still protected "
+            f"({self._weight_update_state}); call "
+            "recover_weight_update_cleanup() first."
+        )
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
@@ -1863,7 +2022,7 @@ class EngineCoreProc(EngineCore):
 
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
-        return (
+        return not _is_weight_update_protected(self) and (
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
@@ -2580,6 +2739,8 @@ class EngineCoreProc(EngineCore):
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
+        if _is_weight_update_protected(self):
+            raise RuntimeError(self._weight_update_protection_error("pause scheduling"))
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:

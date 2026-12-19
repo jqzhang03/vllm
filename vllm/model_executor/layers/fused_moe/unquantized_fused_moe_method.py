@@ -106,14 +106,31 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         unpadded_hidden = self.moe.hidden_dim_unpadded
         assert unpadded_hidden is not None
         unpadded_up = unpadded_intermediate * (2 if self.moe.is_act_and_mul else 1)
+        from vllm.model_executor.offloader.moe.runtime import (
+            maybe_slot_expert_weights,
+        )
+
+        slot_weights = maybe_slot_expert_weights(
+            layer,
+            num_experts=num_experts,
+            w13_up_dim=w13_up_dim,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            params_dtype=params_dtype,
+        )
         # Fused gate_up_proj (column parallel)
-        w13_weight = torch.nn.Parameter(
-            torch.empty(
+        w13_data = (
+            slot_weights[0]
+            if slot_weights is not None
+            else torch.empty(
                 num_experts,
                 w13_up_dim,
                 hidden_size,
                 dtype=params_dtype,
-            ),
+            )
+        )
+        w13_weight = torch.nn.Parameter(
+            w13_data,
             requires_grad=False,
         )
         layer.register_parameter("w13_weight", w13_weight)
@@ -128,13 +145,18 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             set_weight_attrs(w13_bias, extra_weight_attrs)
             w13_bias.weight_loader_numel = num_experts * unpadded_up
         # down_proj (row parallel)
-        w2_weight = torch.nn.Parameter(
-            torch.empty(
+        w2_data = (
+            slot_weights[1]
+            if slot_weights is not None
+            else torch.empty(
                 num_experts,
                 hidden_size,
                 intermediate_size_per_partition,
                 dtype=params_dtype,
-            ),
+            )
+        )
+        w2_weight = torch.nn.Parameter(
+            w2_data,
             requires_grad=False,
         )
         layer.register_parameter("w2_weight", w2_weight)

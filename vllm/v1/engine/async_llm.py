@@ -1580,10 +1580,21 @@ class AsyncLLM(EngineClient):
         )
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        await self.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            await self.update_weight_version(weight_version)
+        """Finish the weight update and set its version if provided.
+
+        The engine commits the weights, invalidates old KV caches (including
+        persistent connector caches and in-flight completions), and only then
+        applies the version label.
+        """
+        await self.engine_core.finish_weight_update_async(weight_version)
+
+    async def recover_weight_update_cleanup(self) -> None:
+        """Retry the unfinished cache cleanup of the last weight update.
+
+        Safe to call once cleanup has completed (no-op), and refused when the
+        worker commit outcome is uncertain (restart the engine instead).
+        """
+        await self.engine_core.recover_weight_update_cleanup_async()
 
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""

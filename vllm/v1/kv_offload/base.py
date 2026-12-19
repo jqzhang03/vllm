@@ -558,6 +558,18 @@ class OffloadingManager(ABC):
         reset_cache(); blocks it freed are no longer written by them."""
         return
 
+    def invalidate_persistent_cache(self) -> None:
+        """Drop cached blocks that outlive `reset_cache()`, after a weight update.
+
+        Called with the manager lock held, after `reset_cache()`, when cached
+        entries no longer match the model (new weights were committed).
+        Implementations that keep data across resets override this and drain
+        or consume any remaining work before dropping it, so a late completion
+        cannot republish an entry. The default keeps whatever reset_cache()
+        kept.
+        """
+        return
+
     def config_info(self) -> Sequence[ConfigInfoMapping]:
         """Return the info metric labels, one mapping for each series.
 

@@ -4,6 +4,7 @@
 import contextlib
 import os
 import threading
+import time
 import weakref
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, replace
@@ -42,6 +43,9 @@ logger = init_logger(__name__)
 
 STARTUP_POLL_PERIOD_MS = 10000
 ROCM_ENGINE_PROCESS_SHUTDOWN_TIMEOUT_S = 15.0
+# Bound the wait for force-killed engine processes to be reaped before their
+# shared offload region files are reclaimed.
+_ENGINE_PROCESS_REAP_TIMEOUT_S = 5.0
 
 
 def get_engine_process_shutdown_timeout(
@@ -259,6 +263,70 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
+def _get_engine_region_ids(
+    vllm_config: VllmConfig, local_engine_count: int, start_index: int
+) -> list[str]:
+    """Engine ids of the shared offload regions this manager's processes own.
+
+    `EngineCoreProc.run_engine_core` suffixes the configured engine id with
+    the global DP rank when it runs data parallel. Replay that naming so the
+    manager can reclaim the files of its own engines after forced exit.
+    """
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    base_engine_id = getattr(kv_transfer_config, "engine_id", None)
+    if not base_engine_id:
+        return []
+    data_parallel_size = vllm_config.parallel_config.data_parallel_size
+    return [
+        f"{base_engine_id}_dp{start_index + index}"
+        if data_parallel_size > 1 or start_index + index > 0
+        else base_engine_id
+        for index in range(local_engine_count)
+    ]
+
+
+def _cleanup_engine_region_files(engine_ids: Sequence[str]) -> None:
+    """Reclaim the shared offload regions of engines that have exited."""
+    if not engine_ids:
+        return
+    try:
+        from vllm.v1.kv_offload.cpu.shared_offload_region import (
+            cleanup_engine_region_files,
+        )
+    except Exception:
+        logger.warning(
+            "[shutdown] Process manager: cannot import offload region cleanup",
+            exc_info=True,
+        )
+        return
+    for engine_id in engine_ids:
+        try:
+            removed = cleanup_engine_region_files(engine_id)
+        except Exception:
+            logger.warning(
+                "[shutdown] Process manager: failed to reclaim offload region "
+                "files for engine %s",
+                engine_id,
+                exc_info=True,
+            )
+            continue
+        if removed:
+            logger.info(
+                "[shutdown] Process manager: removed %d offload region file(s) "
+                "for engine %s",
+                len(removed),
+                engine_id,
+            )
+
+
+def _shutdown_processes_and_cleanup_regions(
+    procs: list[BaseProcess], engine_ids: Sequence[str]
+) -> None:
+    """Finalizer fallback: stop processes, then reclaim their region files."""
+    shutdown(procs)
+    _cleanup_engine_region_files(engine_ids)
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
@@ -292,6 +360,9 @@ class CoreEngineProcManager:
             common_kwargs["client_handshake_address"] = client_handshake_address
 
         is_dp = vllm_config.parallel_config.data_parallel_size > 1
+        self._engine_region_ids = _get_engine_region_ids(
+            vllm_config, local_engine_count, start_index
+        )
 
         from vllm.v1.engine.core import EngineCoreProc
 
@@ -312,7 +383,12 @@ class CoreEngineProcManager:
                 )
             )
 
-        self._finalizer = weakref.finalize(self, shutdown, self.processes)
+        self._finalizer = weakref.finalize(
+            self,
+            _shutdown_processes_and_cleanup_regions,
+            self.processes,
+            self._engine_region_ids,
+        )
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
         self._coord_store: object | None = None
@@ -371,7 +447,27 @@ class CoreEngineProcManager:
                     "cleanup grace after immediate request abort",
                     process_timeout,
                 )
-            shutdown(self.processes, timeout=process_timeout)
+            engine_region_ids = getattr(self, "_engine_region_ids", ())
+            try:
+                shutdown(self.processes, timeout=process_timeout)
+            finally:
+                if engine_region_ids:
+                    self._wait_for_processes_to_exit()
+                    _cleanup_engine_region_files(engine_region_ids)
+
+    def _wait_for_processes_to_exit(self) -> None:
+        """Wait for force-killed engine processes so no mapping outlives its file."""
+        deadline = time.monotonic() + _ENGINE_PROCESS_REAP_TIMEOUT_S
+        for proc in self.processes:
+            try:
+                if proc.is_alive():
+                    proc.join(max(deadline - time.monotonic(), 0.0))
+            except Exception:
+                logger.warning(
+                    "[shutdown] Process manager: failed to wait for process %s",
+                    proc.name,
+                    exc_info=True,
+                )
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""

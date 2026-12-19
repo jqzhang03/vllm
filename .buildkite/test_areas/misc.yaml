@@ -74,6 +74,15 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
+    - csrc/native_kv_cache.cpp
+    - csrc/native_kv_cache.h
+    - csrc/native_kv_cache_py.cpp
+    - csrc/native_kv_dram.cpp
+    - csrc/native_kv_dram.h
+    - csrc/native_kv_dram_py.cpp
+    - csrc/native_kv_copy.cpp
+    - csrc/native_kv_copy.h
+    - csrc/native_kv_copy_py.cpp
     - vllm/config/
     - vllm/env_override.py
     - vllm/distributed/

@@ -222,6 +222,24 @@ async def finish_weight_update(
     return JSONResponse(content=content)
 
 
+@router.post("/recover_weight_update_cleanup")
+async def recover_weight_update_cleanup(raw_request: Request):
+    """Retry the cache cleanup of a weight update whose commit succeeded.
+
+    A no-op once cleanup has completed. Refused when the worker commit outcome
+    is uncertain; restart the engine in that case.
+    """
+    try:
+        await engine_client(raw_request).recover_weight_update_cleanup()
+    except Exception as err:  # pragma: no cover - defensive
+        logger.exception("Failed to recover weight update cleanup")
+        return JSONResponse(
+            content={"error": f"Failed to recover weight update cleanup: {err}"},
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+        )
+    return JSONResponse(content={"message": "Weight update cleanup recovered"})
+
+
 @router.post("/update_weight_version")
 async def update_weight_version(
     raw_request: Request,

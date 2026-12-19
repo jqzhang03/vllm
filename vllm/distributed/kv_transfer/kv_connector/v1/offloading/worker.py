@@ -32,6 +32,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.nvtx_trace import mark
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
@@ -278,6 +279,7 @@ class OffloadingConnectorWorker:
 
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
+            mark(f"kv:h2d_submit req={entry.req_id} job={job_id} sync={entry.sync}")
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             if entry.sync:
@@ -350,6 +352,7 @@ class OffloadingConnectorWorker:
             self._connector_worker_meta.mark_completed(job_id)
             req_id = self._load_jobs.pop(job_id, None)
             if req_id is not None:
+                mark(f"kv:h2d_done req={req_id} job={job_id}")
                 finished_recving.add(req_id)
 
         return set(), finished_recving

@@ -272,6 +272,57 @@ class Transfer:
     failed: bool = False
 
 
+def _build_native_copy_plan(
+    cpu_rows: list[TensorRows],
+    blocks_per_chunk: int,
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]],
+):
+    """Build the C++ cross-layer copy plan for the direct 1:1 layout.
+
+    Returns None when the layout is not supported (blocks_per_chunk != 1) or
+    the extension does not expose NativeCopyPlan, so the caller keeps the
+    Python planner."""
+    if blocks_per_chunk != 1:
+        logger.info(
+            "native_copy_plan requires blocks_per_chunk == 1 (got %d); "
+            "using the Python copy planner",
+            blocks_per_chunk,
+        )
+        return None
+    try:
+        import vllm.fs_io_C as fs_io_C
+    except ImportError:
+        fs_io_C = None
+    plan_cls = getattr(fs_io_C, "NativeCopyPlan", None)
+    if plan_cls is None:
+        logger.warning(
+            "native_copy_plan requested but vllm.fs_io_C has no NativeCopyPlan; "
+            "rebuild the extension or remove the flag"
+        )
+        return None
+    rows = [(r.base, r.stride, r.size, r.num_rows) for r in cpu_rows]
+    groups = [
+        [(ref.tensor_idx, ref.page_size_bytes) for ref in refs]
+        for refs in layer_refs_per_group
+    ]
+    try:
+        plan = plan_cls(rows, groups, blocks_per_chunk)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "native_copy_plan cannot model this KV mapping (%s); "
+            "using the Python copy planner",
+            exc,
+        )
+        return None
+    logger.info(
+        "native_copy_plan active: %d KV tensors, %d groups, %d layer refs",
+        plan.num_tensors,
+        plan.num_groups,
+        plan.num_refs,
+    )
+    return plan
+
+
 class CopyPlanner:
     """Computes the copy descriptors of transfers in one direction, either
     CPU->device or device->CPU, from the resolved device pointers and where the
@@ -284,6 +335,8 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        *,
+        native_copy_plan: bool = False,
     ):
         """Initialize a CopyPlanner.
 
@@ -295,6 +348,10 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            native_copy_plan: if True, fill direct-layout descriptors with the
+                C++ NativeCopyPlan (requires blocks_per_chunk == 1 and an
+                extension that exposes it; otherwise the Python planner is
+                used).
 
         """
         assert len(cpu_rows) > 0
@@ -315,6 +372,11 @@ class CopyPlanner:
         )
         self._fill_group_ops = (
             self._fill_canonical_ops if canonical_layout else self._fill_direct_ops
+        )
+        self._native_copy_plan = (
+            _build_native_copy_plan(cpu_rows, blocks_per_chunk, layer_refs_per_group)
+            if native_copy_plan and not canonical_layout
+            else None
         )
         # Reusable per-block base-pointer scratch for the canonical fill,
         # sized to the largest possible group (grown on demand)
@@ -500,6 +562,18 @@ class CopyPlanner:
         Returns (number of descriptors filled, bytes they copy)."""
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
+        if self._native_copy_plan is not None:
+            op_idx, num_transfer_bytes = self._native_copy_plan.fill(
+                gpu_ptrs=device_ptrs.ptrs,
+                chunk_ids=cpu_blocks,
+                group_block_counts=device_ptrs.group_block_counts,
+                store=self.device_to_cpu,
+                src=all_src,
+                dst=all_dst,
+                sizes=all_sizes,
+            )
+            assert op_idx <= len(all_sizes)
+            return op_idx, num_transfer_bytes
         num_cpu_blocks = len(cpu_blocks)
 
         cpu_offset = 0
@@ -546,6 +620,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        native_copy_plan: bool = False,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -559,6 +634,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            native_copy_plan: if True, use the C++ NativeCopyPlan for direct
+                layout descriptors.
 
         """
         for cpu_tensor in cpu_tensors:
@@ -571,6 +648,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            native_copy_plan=native_copy_plan,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -758,10 +836,13 @@ class CPUOffloadingWorker(OffloadingWorker):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
+        native_copy_plan: bool = False,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start_deferred_setup(); prefault_shard is then the share this worker
-        pre-faults first, and pin_pace paces its pinning (see pin_mmap_region)."""
+        pre-faults first, and pin_pace paces its pinning (see pin_mmap_region).
+        native_copy_plan selects the C++ cross-layer descriptor planner for the
+        direct layout; unsupported layouts fall back to the Python planner."""
         assert not canonical_layout or mmap_region is not None
         self._runtime = runtime if runtime is not None else get_device_runtime()
         # The caller owns mmap_region until this constructor returns. After a
@@ -840,6 +921,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                     host_memory_is_pinned=host_memory_is_pinned,
                     page_sizes=page_sizes,
                 ),
+                native_copy_plan=native_copy_plan,
             )
 
         self._store_handler = make_handler(device_to_cpu=True)

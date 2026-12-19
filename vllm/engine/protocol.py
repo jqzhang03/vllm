@@ -361,6 +361,10 @@ class EngineClient(ABC):
         """Finish the weight update and set its version if provided."""
         raise NotImplementedError
 
+    async def recover_weight_update_cleanup(self) -> None:
+        """Retry the unfinished cache cleanup of the last weight update."""
+        raise NotImplementedError
+
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
         raise NotImplementedError

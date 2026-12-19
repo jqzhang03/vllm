@@ -5,6 +5,7 @@ import pytest
 import regex as re
 import torch
 
+from tests.models.utils import check_logprobs_close
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -379,3 +380,111 @@ def test_cache_scale_rules_run_before_stacked_rules(quant_config, name, expected
     assert mapper.map_name("h.0.self_attn.k_proj.weight") == (
         "h.0.self_attn.qkv_proj.weight"
     )
+
+
+def _logprobs_outputs(
+    token_ids: list[int], topk: list[dict[int, float]]
+) -> tuple[list[int], str, list[dict[int, float]]]:
+    return token_ids, "", topk
+
+
+def _assert_logprobs_close(outputs_0, outputs_1, **kwargs) -> None:
+    check_logprobs_close(
+        outputs_0_lst=[outputs_0],
+        outputs_1_lst=[outputs_1],
+        name_0="seq0",
+        name_1="seq1",
+        warn_on_mismatch=False,
+        **kwargs,
+    )
+
+
+def test_check_logprobs_close_always_checks_matching_tokens_past_the_first():
+    """Equal generated tokens must not end the comparison while always_check is on."""
+    topk = {10: -0.1, 20: -0.2}
+    outputs_0 = _logprobs_outputs([10, 20, 30], [topk, topk, {30: -0.1, 40: -0.2}])
+    outputs_1 = _logprobs_outputs([10, 20, 30], [topk, topk, {31: -0.1, 40: -0.2}])
+
+    _assert_logprobs_close(outputs_0, outputs_0, always_check_logprobs=True)
+    with pytest.raises(AssertionError, match="Matched tokens"):
+        _assert_logprobs_close(outputs_0, outputs_1, always_check_logprobs=True)
+    # Matching tokens are only inspected when requested.
+    _assert_logprobs_close(outputs_0, outputs_1)
+
+
+def test_check_logprobs_close_always_stops_after_the_first_token_mismatch():
+    """The mismatching position is checked; later contexts have diverged."""
+    outputs_0 = _logprobs_outputs(
+        [10, 20, 30, 40],
+        [
+            {10: -0.1, 99: -0.5},
+            {20: -0.1, 99: -0.5},
+            {30: -0.1, 31: -0.5},
+            {40: -0.1},
+        ],
+    )
+    outputs_1 = _logprobs_outputs(
+        [10, 20, 31, 41],
+        [
+            {10: -0.1, 99: -0.5},
+            {20: -0.1, 99: -0.5},
+            {31: -0.1, 30: -0.5},
+            {41: -0.1},
+        ],
+    )
+    _assert_logprobs_close(outputs_0, outputs_1, always_check_logprobs=True)
+
+    # The diverging position itself is still checked.
+    bad_topk = [*outputs_1[2][:2], {99: -0.1}, outputs_1[2][3]]
+    outputs_1_bad = _logprobs_outputs(outputs_1[0], bad_topk)
+    with pytest.raises(AssertionError):
+        _assert_logprobs_close(outputs_0, outputs_1_bad, always_check_logprobs=True)
+
+
+def test_check_logprobs_close_default_checks_only_the_mismatching_position():
+    """Without always_check, equal-token positions are not inspected."""
+    outputs_0 = _logprobs_outputs(
+        [10, 20, 30],
+        [{10: -0.1}, {20: -0.1}, {30: -0.1, 31: -0.5}],
+    )
+    outputs_1 = _logprobs_outputs(
+        [10, 20, 31],
+        [{11: -0.1}, {21: -0.1}, {31: -0.1, 30: -0.5}],
+    )
+    _assert_logprobs_close(outputs_0, outputs_1)
+
+    outputs_1_bad = _logprobs_outputs(
+        [10, 20, 31], [{11: -0.1}, {21: -0.1}, {31: -0.1}]
+    )
+    with pytest.raises(AssertionError):
+        _assert_logprobs_close(outputs_0, outputs_1_bad)
+
+
+def test_check_logprobs_close_near_tie_tolerance_still_applies():
+    """near_tie_tol only absorbs tokens close to the other side's top-k floor."""
+    outputs_0 = _logprobs_outputs(
+        [10, 20],
+        [{10: -0.1, 30: -0.5}, {20: -0.1, 30: -0.5}],
+    )
+    outputs_1 = _logprobs_outputs(
+        [10, 21],
+        [{10: -0.1, 30: -0.5}, {21: -0.1, 30: -0.5}],
+    )
+    with pytest.raises(AssertionError):
+        _assert_logprobs_close(outputs_0, outputs_1, always_check_logprobs=True)
+    _assert_logprobs_close(
+        outputs_0, outputs_1, always_check_logprobs=True, near_tie_tol=0.25
+    )
+
+    far_0 = _logprobs_outputs(
+        [10, 20],
+        [{10: -0.1, 30: -0.5}, {20: -2.0, 30: -0.1}],
+    )
+    far_1 = _logprobs_outputs(
+        [10, 21],
+        [{10: -0.1, 30: -0.5}, {21: -0.1, 30: -0.5}],
+    )
+    with pytest.raises(AssertionError):
+        _assert_logprobs_close(
+            far_0, far_1, always_check_logprobs=True, near_tie_tol=0.25
+        )

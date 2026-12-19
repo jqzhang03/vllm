@@ -55,9 +55,11 @@ class RLOfflineMixin(OfflineInferenceMixin):
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finish the weight update and set its version if provided."""
-        self.llm_engine.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            self.llm_engine.set_weight_version(weight_version)
+        self.llm_engine.finish_weight_update(weight_version)
+
+    def recover_weight_update_cleanup(self) -> None:
+        """Retry the unfinished cache cleanup of the last weight update."""
+        self.llm_engine.recover_weight_update_cleanup()
 
     def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""

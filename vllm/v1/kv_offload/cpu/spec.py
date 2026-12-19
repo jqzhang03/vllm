@@ -338,6 +338,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
                 runtime=runtime,
+                native_copy_plan=bool(
+                    self.extra_config.get("native_copy_plan", False)
+                ),
             )
         except Exception:
             if mmap_region is not None:

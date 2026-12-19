@@ -415,6 +415,55 @@ const DEFINITIONS: &[Definition] = &[
         labels: &["tier"],
         kind: Kind::Counter,
     },
+    // `TieringOffloadingSpec.build_metric_definitions`, declared only with
+    // `ssd_write_policy: "on_eviction"`, which only then reports them.
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_submitted",
+        help: "Number of primary-tier chunks handed to a secondary tier as asynchronous \
+               demotion write jobs when primary allocation pressure evicts them",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_completed",
+        help: "Number of demoted chunks whose secondary-tier copy was published after a \
+               successful write",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_failed",
+        help: "Number of demoted chunks whose write failed or was rejected; their primary \
+               slot was released after consuming the completion",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_dropped",
+        help: "Number of eviction victims released without a demotion write because the \
+               secondary tier could not accept one",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_reclaimed",
+        help: "Number of eviction victims reclaimed directly because the secondary tier \
+               already published a readable copy",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_write_bytes",
+        help: "Total bytes written by successful demotion jobs",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_demotion_reserved_slots",
+        help: "Number of primary-tier slots currently retained for in-flight demotions",
+        labels: &["tier"],
+        kind: Kind::Gauge,
+    },
     // `KVCRSecondaryTierManager.build_metric_definitions`, declared only with
     // `enable_telemetry`, which only then reports them.
     Definition {

@@ -194,6 +194,90 @@ class TieringMetricsTracker:
         """Record primary chunks allocated for a promotion's deferred write."""
         self._tier_states[tier_idx].primary_write_chunk_count += chunk_count
 
+    def on_demotion_submitted(self, tier_idx: int, chunk_count: int) -> None:
+        """Record DRAM chunks handed to a tier as demotion write jobs."""
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_SUBMITTED,
+            chunk_count,
+            labelvalues=self.tier_label(tier_idx),
+        )
+
+    def on_demotion_completed(
+        self, tier_idx: int, chunk_count: int, transfer_bytes: int
+    ) -> None:
+        """Record demotion keys this job newly published to the SSD tier."""
+        labelvalues = self.tier_label(tier_idx)
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_COMPLETED, chunk_count, labelvalues
+        )
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_WRITE_BYTES,
+            transfer_bytes,
+            labelvalues,
+        )
+
+    def on_demotion_failed(self, tier_idx: int, chunk_count: int) -> None:
+        """Record demotion keys whose write failed or was not accepted."""
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_FAILED,
+            chunk_count,
+            labelvalues=self.tier_label(tier_idx),
+        )
+
+    def on_demotion_dropped(self, tier_idx: int, chunk_count: int) -> None:
+        """Record reserved victims released without a demotion write."""
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_DROPPED,
+            chunk_count,
+            labelvalues=self.tier_label(tier_idx),
+        )
+
+    def on_demotion_reclaimed(self, tier_idx: int, chunk_count: int) -> None:
+        """Record reserved victims reclaimed from an already-published copy.
+
+        Covers both the published-copy probe before submitting a demotion and
+        per-key ``replica`` / ``inflight_duplicate`` store outcomes after it.
+        """
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.DEMOTION_RECLAIMED,
+            chunk_count,
+            labelvalues=self.tier_label(tier_idx),
+        )
+
+    def on_prefetch_probe(
+        self, *, admitted: bool, chunks: int = 0, bytes: int = 0
+    ) -> None:
+        """Account one bounded queued-request prefetch probe."""
+        self._stats.increase_counter(TieringOffloadingMetrics.PREFETCH_PROBES)
+        if admitted:
+            self._stats.increase_counter(TieringOffloadingMetrics.PREFETCH_REQUESTS)
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.PREFETCH_CHUNKS, chunks
+            )
+            self._stats.increase_counter(TieringOffloadingMetrics.PREFETCH_BYTES, bytes)
+        else:
+            self._stats.increase_counter(TieringOffloadingMetrics.PREFETCH_DEFERRED)
+
+    def on_prefetch_consumed(self, chunks: int) -> None:
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PREFETCH_CONSUMED_CHUNKS, chunks
+        )
+
+    def on_prefetch_unused(self, chunks: int) -> None:
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PREFETCH_UNUSED_CHUNKS, chunks
+        )
+
+    def on_prefetch_cancelled(self, chunks: int) -> None:
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PREFETCH_CANCELLED_CHUNKS, chunks
+        )
+
+    def on_prefetch_evicted(self, chunks: int) -> None:
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PREFETCH_EVICTED_CHUNKS, chunks
+        )
+
     def record_backpressure(
         self,
         tiers: list[SecondaryTierManager],
@@ -224,9 +308,11 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
+    def take_stats(
+        self, demotion_reserved: int | None = None
+    ) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()
-        self._observe_active_transfer_stats(active_transfer_stats)
+        self._observe_active_transfer_stats(active_transfer_stats, demotion_reserved)
 
         stats = None
         if not active_transfer_stats.is_empty():
@@ -254,38 +340,72 @@ class TieringMetricsTracker:
         job_metadata: _JobMetadataLike,
         completed_job: JobResult,
     ) -> None:
+        """Account actual I/O bytes/time of a job, including partial successes.
+
+        Three quantities are kept distinct:
+
+        * actual I/O bytes (`READ_BYTES` / `WRITE_BYTES`): the tier-reported
+          `transfer_bytes`, i.e. every chunk actually read or newly published.
+          For a store this is exactly the published write bytes; replicas and
+          in-flight duplicates contribute none.
+        * reusable prefix (`READ_REUSABLE_BYTES`): promotion keys the request can
+          actually reload (`successful_keys` after a partial read). This can be
+          strictly smaller than the actual read bytes when a parallel read
+          completed chunks past a failed gap.
+        * wait time (`WRITE_WAIT_TIME`): time a deduplicated store spent
+          following another job's in-flight publish, not its own I/O time.
+        """
         transfer_job = job_metadata.transfer_job
         labelvalues = self.tier_label(job_metadata.tier_idx)
-        completed_key_count = len(transfer_job.keys)
+        is_promotion = transfer_job.is_promotion
         if not completed_job.success:
             failure_metric = (
                 TieringOffloadingMetrics.PROMOTION_JOB_FAILURES
-                if transfer_job.is_promotion
+                if is_promotion
                 else TieringOffloadingMetrics.CASCADE_JOB_FAILURES
             )
             self._stats.increase_counter(failure_metric, labelvalues=labelvalues)
-            if transfer_job.is_promotion and completed_job.successful_keys:
-                completed_key_count = len(completed_job.successful_keys)
-            else:
-                return
 
         bytes_metric = (
             TieringOffloadingMetrics.READ_BYTES
-            if transfer_job.is_promotion
+            if is_promotion
             else TieringOffloadingMetrics.WRITE_BYTES
         )
         time_metric = (
             TieringOffloadingMetrics.READ_TIME
-            if transfer_job.is_promotion
+            if is_promotion
             else TieringOffloadingMetrics.WRITE_TIME
         )
-        transfer_size = completed_key_count * self._primary_chunk_size
-        if completed_job.success and completed_job.transfer_bytes is not None:
+        # Tiers that report per-job bytes use them for successes and partial
+        # failures alike. The legacy whole-job contract (transfer_bytes=None)
+        # is estimated from the keys only when the job succeeded.
+        if completed_job.transfer_bytes is not None:
             transfer_size = completed_job.transfer_bytes
+        elif completed_job.success:
+            transfer_size = len(transfer_job.keys) * self._primary_chunk_size
+        else:
+            transfer_size = 0
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)
         if completed_job.transfer_time is not None:
             self._stats.increase_counter(
                 time_metric, completed_job.transfer_time, labelvalues
+            )
+        if is_promotion:
+            reusable_keys = (
+                transfer_job.keys
+                if completed_job.success
+                else (completed_job.successful_keys or ())
+            )
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.READ_REUSABLE_BYTES,
+                len(reusable_keys) * self._primary_chunk_size,
+                labelvalues,
+            )
+        elif completed_job.wait_time is not None:
+            self._stats.increase_counter(
+                TieringOffloadingMetrics.WRITE_WAIT_TIME,
+                completed_job.wait_time,
+                labelvalues,
             )
 
     def _observe_promotion_latency(
@@ -306,7 +426,9 @@ class TieringMetricsTracker:
             ),
         )
 
-    def _observe_active_transfer_stats(self, stats: OffloadingConnectorStats) -> None:
+    def _observe_active_transfer_stats(
+        self, stats: OffloadingConnectorStats, demotion_reserved: int | None
+    ) -> None:
         for tier_idx, state in enumerate(self._tier_states):
             labelvalues = self.tier_label(tier_idx)
             write_usage = (
@@ -343,6 +465,12 @@ class TieringMetricsTracker:
                 TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
                 state.deferred_release_chunk_count,
                 labelvalues,
+            )
+        if demotion_reserved is not None and self._tier_types:
+            stats.set_gauge(
+                TieringOffloadingMetrics.DEMOTION_RESERVED_SLOTS,
+                demotion_reserved,
+                labelvalues=self.tier_label(0),
             )
 
     def _observe_resolved_lookup(

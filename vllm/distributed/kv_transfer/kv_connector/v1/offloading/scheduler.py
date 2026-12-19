@@ -63,6 +63,7 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.nvtx_trace import mark
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1000,6 +1001,7 @@ class OffloadingConnectorScheduler:
         # First manager-touching hook of a step: opens the step-scoped region,
         # closed at the end of build_connector_meta.
         self._acquire_step()
+        mark(f"kv:lookup_start req={request.request_id}")
 
         req_status = self._req_status[request.request_id]
         for group_state in req_status.group_states:
@@ -1012,6 +1014,7 @@ class OffloadingConnectorScheduler:
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
             )
+            mark(f"kv:lookup_wait req={request.request_id} in_flight=1")
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
@@ -1046,6 +1049,10 @@ class OffloadingConnectorScheduler:
 
         sync_load = self._reserve_sync_load(
             req_status, num_computed_tokens, num_hit_tokens
+        )
+        mark(
+            f"kv:lookup_ret req={request.request_id} hit={num_hit_tokens} "
+            f"sync={bool(num_hit_tokens) and not sync_load}"
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
@@ -1589,6 +1596,61 @@ class OffloadingConnectorScheduler:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
+    def _maybe_start_prefetch(self, scheduler_output: SchedulerOutput) -> None:
+        """Offer queued (not scheduled this step) requests to bounded prefetch.
+
+        The tiering manager owns admission and budgets; this hook only picks
+        candidates from the connector's queued request states, in arrival
+        order, and passes the ordered prefix keys beyond locally computed
+        tokens. Only a single full-attention group is considered in this
+        first version; other layouts are left to on-demand promotion.
+        """
+        prefetch = getattr(self.manager, "prefetch_request", None)
+        if prefetch is None or not getattr(self.manager, "prefetch_enabled", False):
+            return
+        if not self._offloading_enabled or not self.access_mode.can_read:
+            return
+        if len(self.config.kv_group_configs) != 1:
+            return
+        group_config = self.config.kv_group_configs[0]
+        if group_config.sliding_window_size_in_chunks is not None:
+            return
+        tokens_per_chunk = group_config.tokens_per_chunk
+        scheduled = scheduler_output.num_scheduled_tokens
+        for req_id, req_status in list(self._req_status.items()):
+            if req_id in scheduled:
+                continue
+            req = req_status.req
+            if req.is_finished() or req.status is not RequestStatus.WAITING:
+                continue
+            if (
+                req_status.transfer_jobs
+                or req_status.load_sources
+                or req_status.finished_signaled
+                or req_status.load_failed
+                or req_status.max_load_tokens == 0
+                or req.skip_reading_external_kv
+            ):
+                continue
+            group_state = req_status.group_states[0]
+            start_tokens = max(
+                req_status.num_locally_computed_tokens, req.num_computed_tokens
+            )
+            start_chunk = start_tokens // tokens_per_chunk
+            num_chunks = min(
+                len(group_state.offload_keys),
+                cdiv(req.num_prompt_tokens, tokens_per_chunk),
+            )
+            if req_status.max_load_tokens is not None:
+                num_chunks = min(
+                    num_chunks,
+                    start_chunk + cdiv(req_status.max_load_tokens, tokens_per_chunk),
+                )
+            keys = list(group_state.offload_keys[start_chunk:num_chunks])
+            if not keys:
+                continue
+            prefetch(req_status.make_req_context(), keys)
+
     def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
         """Requests whose committed plan must keep its pins this step.
 
@@ -1638,6 +1700,10 @@ class OffloadingConnectorScheduler:
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
         )
+        # Bounded queued-request SSD->DRAM prefetch: only requests that were
+        # not scheduled in this step are candidates. Runs before store/load
+        # submissions and before on_schedule_end() flushes promotions.
+        self._maybe_start_prefetch(scheduler_output)
 
         # Flush jobs for preempted requests.
         for req_id in scheduler_output.preempted_req_ids or ():
@@ -2025,6 +2091,23 @@ class OffloadingConnectorScheduler:
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
             self._reset_cache(core_block_ids)
+
+    def invalidate_persistent_cache(self) -> None:
+        """Drop cached chunks that survive reset_cache() after a weight update.
+
+        Runs after reset_cache() and before the scheduler resumes. The manager
+        drains any remaining tier jobs and consumes their completions before
+        clearing persistent tier state, so an old completion cannot republish
+        an invalidated entry. Events queued before the reset describe
+        old-weight entries and are dropped with it.
+        """
+        assert not self._current_batch_load_jobs
+        assert not self._current_batch_sync_loads
+        assert not self._current_batch_write_candidate_block_ids
+        with self._manager_locked():
+            self.manager.invalidate_persistent_cache()
+            self._manager_results.events.clear()
+            self._manager_results.events_stale = True
 
     def _reset_cache(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None

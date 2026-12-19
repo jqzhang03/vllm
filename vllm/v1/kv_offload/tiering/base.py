@@ -7,6 +7,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -59,8 +60,14 @@ class TieringOffloadingMetrics:
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_tiering_lookup_async_delay_seconds"
     READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
     READ_TIME = "vllm:kv_offload_tiering_read_time"
+    # Contiguous reusable prefix of promotion jobs (what the request can
+    # actually reload); may be smaller than READ_BYTES on a partial read.
+    READ_REUSABLE_BYTES = "vllm:kv_offload_tiering_read_reusable_bytes"
     WRITE_BYTES = "vllm:kv_offload_tiering_write_bytes"
     WRITE_TIME = "vllm:kv_offload_tiering_write_time"
+    # Time a store job waited for other jobs' in-flight publishes (dedupe
+    # followers); separate from the actual write I/O time above.
+    WRITE_WAIT_TIME = "vllm:kv_offload_tiering_write_wait_time"
     PROMOTION_JOB_FAILURES = "vllm:kv_offload_tiering_promotion_job_failures"
     CASCADE_JOB_FAILURES = "vllm:kv_offload_tiering_cascade_job_failures"
     CHUNK_QUERIES = "vllm:kv_offload_tiering_chunk_queries"
@@ -80,6 +87,23 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
+    DEMOTION_SUBMITTED = "vllm:kv_offload_tiering_demotion_submitted"
+    DEMOTION_COMPLETED = "vllm:kv_offload_tiering_demotion_completed"
+    DEMOTION_FAILED = "vllm:kv_offload_tiering_demotion_failed"
+    DEMOTION_DROPPED = "vllm:kv_offload_tiering_demotion_dropped"
+    DEMOTION_RECLAIMED = "vllm:kv_offload_tiering_demotion_reclaimed"
+    DEMOTION_WRITE_BYTES = "vllm:kv_offload_tiering_demotion_write_bytes"
+    DEMOTION_RESERVED_SLOTS = "vllm:kv_offload_tiering_demotion_reserved_slots"
+    # Bounded queued-request SSD->DRAM prefetch (first version).
+    PREFETCH_PROBES = "vllm:kv_offload_tiering_prefetch_probes"
+    PREFETCH_REQUESTS = "vllm:kv_offload_tiering_prefetch_requests"
+    PREFETCH_CHUNKS = "vllm:kv_offload_tiering_prefetch_chunks"
+    PREFETCH_BYTES = "vllm:kv_offload_tiering_prefetch_bytes"
+    PREFETCH_DEFERRED = "vllm:kv_offload_tiering_prefetch_deferred"
+    PREFETCH_CONSUMED_CHUNKS = "vllm:kv_offload_tiering_prefetch_consumed_chunks"
+    PREFETCH_UNUSED_CHUNKS = "vllm:kv_offload_tiering_prefetch_unused_chunks"
+    PREFETCH_CANCELLED_CHUNKS = "vllm:kv_offload_tiering_prefetch_cancelled_chunks"
+    PREFETCH_EVICTED_CHUNKS = "vllm:kv_offload_tiering_prefetch_evicted_chunks"
 
 
 class TransferJob(ABC):
@@ -149,6 +173,22 @@ class ClaimResult(NamedTuple):
     rejected_keys: list[OffloadKey]
 
 
+class StoreOutcome(StrEnum):
+    """Per-key outcome of a store job on a secondary tier.
+
+    ``PUBLISHED`` is a key this job newly made READY; ``REPLICA`` was already
+    READY when the job was submitted; ``INFLIGHT_DUPLICATE`` followed another
+    job's write of the same key and became READY with it; ``FAILED`` covers a
+    short write, an invalid chunk, insufficient capacity, a key left unreached
+    by an earlier failure, and a duplicate whose original write failed.
+    """
+
+    PUBLISHED = "published"
+    REPLICA = "replica"
+    INFLIGHT_DUPLICATE = "inflight_duplicate"
+    FAILED = "failed"
+
+
 @dataclass(slots=True)
 class JobResult:
     """Result of an async transfer job."""
@@ -160,8 +200,16 @@ class JobResult:
     # keys that were successfully loaded. None means all keys share the fate
     # indicated by `success`. Must be a subset of the job's original keys.
     successful_keys: Collection[OffloadKey] | None = None
+    # Actual I/O time of this job's own worker (seconds); excludes queueing and
+    # waiting for another job's in-flight publish. None when unknown.
     transfer_time: float | None = None
+    # Actual I/O bytes: bytes read for a promotion (all completed chunk reads,
+    # including any beyond a failed gap) or newly published bytes for a store.
+    # Never the estimated reusable prefix; that is len(successful_keys) x chunk.
     transfer_bytes: int | None = None
+    # Store jobs only: seconds spent waiting for another job's in-flight
+    # publish (dedupe followers). None when the tier does not report it.
+    wait_time: float | None = None
     # `time.monotonic()` when the job finished; None means when it was polled.
     finished_at: float | None = None
     # Only applicable to failed promotion jobs. Set when the tier's I/O may
@@ -171,6 +219,11 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+    # Only applicable to store jobs from tiers that report per-key outcomes.
+    # Aligned with the job's keys in submission order. None means the tier did
+    # not report per-key outcomes and `success`/`transfer_bytes` describe the
+    # whole job, as for the filesystem tier.
+    store_outcomes: Collection[StoreOutcome] | None = None
 
 
 @dataclass(frozen=True)
@@ -487,6 +540,16 @@ class SecondaryTierManager(ABC):
         """
         return
 
+    def probe_published(self, keys: Collection[OffloadKey]) -> list[bool]:
+        """Whether each key already has a published, readable copy.
+
+        A policy-free probe used when the primary considers reclaiming an
+        eviction victim whose data is already in this tier.  It must not start
+        lookups or record request decisions.  The default assumes no readable
+        copy, so the caller falls back to writing the data.
+        """
+        return [False] * len(keys)
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Process remotely-originated requests using the parent manager.
 
@@ -536,6 +599,15 @@ class SecondaryTierManager(ABC):
         release.
         """
         pass
+
+    def invalidate_persistent_cache(self) -> None:
+        """Drop stored data that outlives `reset_cache()` after a weight update.
+
+        Called after every in-flight job was drained and its completion
+        consumed, so no late completion can republish an entry. The default
+        keeps the tier's data; persistent tiers that can drop it override.
+        """
+        return
 
     def shutdown(self) -> None:
         """Release resources held by this tier (threads, connections, etc.)."""

@@ -144,8 +144,10 @@ def check_logprobs_close(
     which should be similar but not necessarily equal.
 
     How sample logprobs are compared:
-    * `always_check_logprobs == True`: set of highest-logprob token ids
-      must match between seq0 and seq1 at all sampled token offsets
+    * `always_check_logprobs == True`: generated token ids are checked
+      against the other sequence's top-k logprobs at every sampled token
+      offset up to and including the first offset where generated token
+      ids differ
     * `always_check_logprobs == False`: highest-logprob token ids are
       only compared at sampled token offsets for which generated token
       ids don't match
@@ -168,7 +170,8 @@ def check_logprobs_close(
                                  num_outputs_0_skip_tokens
       warn_on_mismatch: Issue a warning if there is token-wise or text-wise
                         mismatch between the two sequences
-      always_check_logprobs: If true, check logprobs even when tokens match
+      always_check_logprobs: If true, check logprobs even when tokens match,
+                             up to and including the first token mismatch
       near_tie_tol: If > 0, tolerate near-ties at the top-k boundary: a
                     token missing from one side's top-k logprobs is accepted
                     when its logprob on the other side is within
@@ -307,8 +310,9 @@ def check_logprobs_close(
 
                         warnings.warn(fail_msg, stacklevel=2)
 
-                # Break out since sequences will now diverge.
-                break
+                if is_tok_mismatch:
+                    # Break out since sequences will now diverge.
+                    break
         else:
             if output_str_0 != output_str_1 and warn_on_mismatch:
                 # The token outputs exactly match,

@@ -513,6 +513,19 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         labelvalues: tuple[str, ...],
         engine_idx: int,
     ) -> None:
+        if value < 0:
+            # A negative counter delta cannot be applied: Prometheus counters
+            # are monotonic.  Skip it (and say which series) rather than let a
+            # rare stats-accounting race kill the output-handler thread.
+            logger.warning(
+                "Skipping negative delta %r for offloading counter %r "
+                "labelvalues=%r engine=%s",
+                value,
+                metric_name,
+                labelvalues,
+                engine_idx,
+            )
+            return
         self._get_prometheus_metric(metric_name, labelvalues, engine_idx).inc(value)
         if labelvalues or not self._observe_deprecated_metrics:
             return

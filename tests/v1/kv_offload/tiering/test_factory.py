@@ -52,6 +52,7 @@ def test_pre_registered_tiers_can_be_imported():
     expected_sources = {
         "example": CacheHitSource.HOST,
         "fs": CacheHitSource.DISK,
+        "native_ssd": CacheHitSource.DISK,
         "obj": CacheHitSource.DISK,
         "p2p": CacheHitSource.P2P,
     }

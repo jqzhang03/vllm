@@ -267,6 +267,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.reset_cache()
         return True
 
+    def invalidate_persistent_cache(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.invalidate_persistent_cache()
+
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_scheduler is not None:
             return self.connector_scheduler.get_stats()

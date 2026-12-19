@@ -589,3 +589,48 @@ class SharedOffloadRegion:
                     "Failed to unlink path %s", self.mmap_path, exc_info=True
                 )
             self._creator = False
+
+
+def engine_region_paths(engine_id: str, *, shm_path: str = SHM_PATH) -> list[str]:
+    """Return the file names backing `engine_id`'s shared offload region.
+
+    Matches the naming `SharedOffloadRegion` uses when no explicit
+    `mmap_path` is given: the base `.mmap` file plus its numbered segment
+    files. Only paths derived from this exact engine id are returned, so
+    removing them cannot touch another engine's region.
+    """
+    if (
+        not engine_id
+        or engine_id in (".", "..")
+        or os.path.basename(engine_id) != engine_id
+    ):
+        raise ValueError(f"Invalid offload engine_id: {engine_id!r}")
+    base = os.path.join(shm_path, f"vllm_offload_{engine_id}.mmap")
+    return [base, *(f"{base}.{i}" for i in range(1, REGION_SEGMENTS))]
+
+
+def cleanup_engine_region_files(
+    engine_id: str, *, shm_path: str = SHM_PATH
+) -> list[str]:
+    """Unlink the files of one exited engine's shared offload region.
+
+    `SharedOffloadRegion.cleanup()` can only unlink a region from the process
+    that created it. When an EngineCore/worker is killed before teardown, its
+    files stay behind and the next start joins those stale files. The process
+    that owns the engine id calls this after the engine processes have exited,
+    so the files of one instance are reclaimed without touching any other
+    instance. Missing files are ignored; returns the removed paths.
+    """
+    removed: list[str] = []
+    for path in engine_region_paths(engine_id, shm_path=shm_path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning(
+                "Failed to remove offload region file %s", path, exc_info=True
+            )
+            continue
+        removed.append(path)
+    return removed

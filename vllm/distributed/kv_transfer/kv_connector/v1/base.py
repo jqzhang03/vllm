@@ -916,3 +916,13 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+    def invalidate_persistent_cache(self) -> None:
+        """Invalidate cached KV that survives `reset_cache()`.
+
+        Called after new model weights are committed and before requests
+        resume, so cached entries computed with the old weights cannot be
+        served. Connectors whose `reset_cache()` already drops every entry can
+        keep the default no-op.
+        """
+        return

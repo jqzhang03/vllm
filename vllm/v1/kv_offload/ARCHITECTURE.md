@@ -21,8 +21,10 @@ Native offload core
         ├─ cpu/ primary tier
         │     spec / manager / policy / transfer worker / shared region
         │        │  ParentManager / SecondaryTierManager
-        │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
+        │        └─ tiering/ secondary tiers (fs, native_ssd, obj, p2p, kvcr, example)
         │              all via the CPU primary
+        │              native_ssd wraps the C++ slot engine (csrc/native_kv_cache*)
+        │              native_dram replaces the CPU primary's pool with C++
         └─ fs/ direct path (FSOffloadingSpec)
               device memory to files, no CPU staging
 ```
@@ -32,7 +34,7 @@ Native offload core
 | Component | Owns | Must not know |
 | --- | --- | --- |
 | `Scheduler`, `KVCacheManager`, `BlockPool` | Admission, GPU block allocation, prefix cache, request lifecycle. | Connector implementation, offload capacity, offload keys, tiers. |
-| `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
+| `KVConnectorBase_V1` | The two-role contract: scheduler-side planning, cache reset/invalidation and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
 | `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
@@ -42,11 +44,13 @@ Native offload core
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
-| `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
+| `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll, on_eviction demotion (reserve victims, submit demotion jobs, release on completion), cache reset and weight-update invalidation of persistent tiers after draining and consuming completions. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`) | When finished/prompt chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
+| `native_ssd` / `NativeKVEngine` | Fixed-capacity SSD slot file, key index, byte quota, LRU, reference protection, bounded read/write job queues. Weight-update invalidation drops the index (not the preallocated slot file) and reload decisions. Its adapter validates the KV layout; C++ only sees byte spans and slot descriptors. | Scheduler state, GPU tensors, model geometry in C++. |
+| `native_dram` / `NativeDramPool` | DRAM slot pool, key index, reference counts, LRU and eviction-slot reservations behind the CPU primary tier's interface. | Scheduler state, GPU tensors, byte movement (the existing CUDA copy stream stays in the worker). |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
 ## Boundary rules

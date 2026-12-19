@@ -549,6 +549,14 @@ class LLMEngine:
     ) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finish the weight update and set its version if provided."""
+        self.engine_core.finish_weight_update(weight_version)
+
+    def recover_weight_update_cleanup(self) -> None:
+        """Retry the unfinished cache cleanup of the last weight update."""
+        self.engine_core.recover_weight_update_cleanup()
+
     def set_weight_version(self, weight_version: str) -> None:
         self.engine_core.set_weight_version(weight_version)
 

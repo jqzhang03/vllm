@@ -15,6 +15,14 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - primary_backend: (optional) Primary-tier implementation: "python" (default,
+    the existing CPUOffloadingManager-based tier) or "native" (the C++
+    NativeDramPrimaryTierManager; requires eviction_policy="lru", no custom
+    policy and store_threshold < 2; retention hints are unsupported)
+  - ssd_write_policy: (optional) When secondary-tier stores are written:
+    "eager" (default) cascades every completed primary store; "on_eviction"
+    writes a chunk only when primary allocation pressure evicts it.  The
+    latter requires primary_backend="native" and exactly one native_ssd tier.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -85,6 +93,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
     CPUPrimaryTierOffloadingManager,
+    PrefetchConfig,
     TieringOffloadingManager,
 )
 
@@ -181,33 +190,58 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         metrics[TieringOffloadingMetrics.READ_BYTES] = OffloadingCounterMetadata(
             documentation=(
-                "Total bytes read from secondary tiers into the primary tier, "
-                "labeled by tier."
+                "Actual bytes read from secondary tiers into the primary tier, "
+                "labeled by tier. Includes chunks completed past a failed gap on "
+                "a partial read; use "
+                "vllm:kv_offload_tiering_read_reusable_bytes for the contiguous "
+                "prefix a request can reload."
             ),
             labelnames=(TIER_LABEL,),
         )
         metrics[TieringOffloadingMetrics.READ_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total time spent reading from secondary tiers into the primary "
-                "tier, in seconds, labeled by tier. Tiers that do not report "
-                "per-job transfer time have no series here. Use "
-                "vllm:kv_offload_tiering_promotion_latency_seconds for "
-                "tier-independent promotion timing."
+                "Actual time spent reading from secondary tiers into the primary "
+                "tier, in seconds, labeled by tier (partial reads included). "
+                "Tiers that do not report per-job transfer time have no series "
+                "here. Use vllm:kv_offload_tiering_promotion_latency_seconds "
+                "for tier-independent promotion timing."
             ),
             labelnames=(TIER_LABEL,),
         )
+        metrics[TieringOffloadingMetrics.READ_REUSABLE_BYTES] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Contiguous reusable prefix bytes of promotion jobs, i.e. the "
+                    "keys the request can actually reload (successful_keys), "
+                    "labeled by tier. On a partial read this is no larger than "
+                    "the actual bytes read."
+                ),
+                labelnames=(TIER_LABEL,),
+            )
+        )
         metrics[TieringOffloadingMetrics.WRITE_BYTES] = OffloadingCounterMetadata(
             documentation=(
-                "Total bytes written from the primary tier to secondary tiers, "
-                "labeled by tier."
+                "Actual bytes written from the primary tier to secondary tiers, "
+                "labeled by tier. For a store this equals the newly published "
+                "write bytes; replicas and in-flight duplicates add none, and "
+                "bytes published before a later write failure are included."
             ),
             labelnames=(TIER_LABEL,),
         )
         metrics[TieringOffloadingMetrics.WRITE_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total time spent writing from the primary tier to secondary "
-                "tiers, in seconds, labeled by tier. Tiers that do not report "
-                "per-job transfer time have no series here."
+                "Actual write I/O time from the primary tier to secondary tiers, "
+                "in seconds, labeled by tier (partial writes included). Excludes "
+                "time a deduplicated store waited for another job's publish "
+                "(vllm:kv_offload_tiering_write_wait_time)."
+            ),
+            labelnames=(TIER_LABEL,),
+        )
+        metrics[TieringOffloadingMetrics.WRITE_WAIT_TIME] = OffloadingCounterMetadata(
+            documentation=(
+                "Total time, in seconds, that store jobs waited for another "
+                "job's in-flight publish to settle (in-flight duplicates), "
+                "labeled by tier. Separate from the actual write I/O time."
             ),
             labelnames=(TIER_LABEL,),
         )
@@ -326,6 +360,137 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
         )
 
+        if extra_config.get("ssd_write_policy", "eager") != "eager":
+            metrics[TieringOffloadingMetrics.DEMOTION_SUBMITTED] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Number of primary-tier chunks handed to a secondary "
+                        "tier as asynchronous demotion write jobs when primary "
+                        "allocation pressure evicts them."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_COMPLETED] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Number of demoted chunks whose secondary-tier copy was "
+                        "published after a successful write."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_FAILED] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Number of demoted chunks whose write failed or was "
+                        "rejected; their primary slot was released after "
+                        "consuming the completion."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_DROPPED] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Number of eviction victims released without a demotion "
+                        "write because the secondary tier could not accept one "
+                        "(read-only or back-pressure)."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_RECLAIMED] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Number of eviction victims reclaimed directly because "
+                        "the secondary tier already published a readable copy."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_WRITE_BYTES] = (
+                OffloadingCounterMetadata(
+                    documentation=(
+                        "Total bytes written by successful demotion jobs; a "
+                        "write the tier deduplicated against an in-flight copy "
+                        "contributes zero."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+            metrics[TieringOffloadingMetrics.DEMOTION_RESERVED_SLOTS] = (
+                OffloadingGaugeMetadata(
+                    documentation=(
+                        "Number of primary-tier slots currently retained for "
+                        "in-flight demotions."
+                    ),
+                    labelnames=(TIER_LABEL,),
+                )
+            )
+
+        metrics[TieringOffloadingMetrics.PREFETCH_PROBES] = OffloadingCounterMetadata(
+            documentation=(
+                "Number of queued-request SSD prefetch probes. Separate from "
+                "lookup()/engine lookup counters."
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_REQUESTS] = OffloadingCounterMetadata(
+            documentation=(
+                "Number of queued requests admitted for bounded SSD->DRAM "
+                "prefetch (a request is admitted only when its whole contiguous "
+                "prefix fits the request/chunk/byte/read-queue budgets)."
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_CHUNKS] = OffloadingCounterMetadata(
+            documentation="Chunks admitted for queued-request prefetch."
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_BYTES] = OffloadingCounterMetadata(
+            documentation=(
+                "Bytes admitted for queued-request prefetch (chunks x primary "
+                "chunk size)."
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_DEFERRED] = OffloadingCounterMetadata(
+            documentation=(
+                "Prefetch probes deferred because a budget was insufficient, "
+                "the SSD prefix failed reload admission, or no contiguous "
+                "prefix existed."
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_CONSUMED_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Prefetched chunks actually adopted by a scheduled "
+                    "request's committed plan."
+                )
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_UNUSED_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Prefetched chunks never consumed (request finished, "
+                    "prefix shortened, or request cancelled)."
+                )
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_CANCELLED_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Prefetched chunks stopped by cancel_load (cancelled or "
+                    "timed-out prefetch without another on-demand consumer)."
+                )
+            )
+        )
+        metrics[TieringOffloadingMetrics.PREFETCH_EVICTED_CHUNKS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Prefetched-and-ready chunks evicted from DRAM before any "
+                    "request consumed them."
+                )
+            )
+        )
+
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
             metrics.update(tier_cls.build_metric_definitions(tier_config))
 
@@ -363,10 +528,61 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
 
+        self.primary_backend = self.extra_config.get("primary_backend") or "python"
+        if self.primary_backend not in ("python", "native"):
+            raise ValueError(
+                "primary_backend must be 'python' or 'native'; "
+                f"got {self.primary_backend!r}"
+            )
+        if self.primary_backend == "native":
+            from vllm.v1.kv_offload.native_dram.manager import (
+                validate_native_primary_config,
+            )
+
+            validate_native_primary_config(self.extra_config)
+
         # Parse secondary tier configurations
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
+
+        self.ssd_write_policy: str = self.extra_config.get("ssd_write_policy", "eager")
+        if self.ssd_write_policy not in ("eager", "on_eviction"):
+            raise ValueError(
+                "ssd_write_policy must be 'eager' or 'on_eviction'; "
+                f"got {self.ssd_write_policy!r}"
+            )
+        if self.ssd_write_policy == "on_eviction":
+            if self.primary_backend != "native":
+                raise ValueError(
+                    "ssd_write_policy='on_eviction' requires "
+                    "primary_backend='native' (the C++ DRAM primary tier)"
+                )
+            if (
+                len(self.secondary_tier_configs) != 1
+                or not isinstance(self.secondary_tier_configs[0], dict)
+                or self.secondary_tier_configs[0].get("type") != "native_ssd"
+            ):
+                raise ValueError(
+                    "ssd_write_policy='on_eviction' supports exactly one "
+                    "'native_ssd' secondary tier"
+                )
+
+        # Bounded queued-request SSD->DRAM prefetch (first version); disabled by
+        # default. All budgets are all-or-nothing per candidate prefix.
+        self.prefetch_config = PrefetchConfig(
+            max_requests=int(self.extra_config.get("prefetch_max_requests", 0)),
+            max_chunks=int(self.extra_config.get("prefetch_max_chunks", 0)),
+            max_bytes=int(self.extra_config.get("prefetch_max_bytes", 0)),
+            max_inflight_jobs=int(
+                self.extra_config.get("prefetch_max_inflight_jobs", 0)
+            ),
+            reserve_free_chunks=int(
+                self.extra_config.get("prefetch_reserve_free_chunks", 0)
+            ),
+            timeout_s=float(self.extra_config.get("prefetch_timeout_s", 0.0)),
+        )
+        self.prefetch_config.validate()
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
@@ -460,12 +676,26 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 )
                 self._scheduler_mmap = scheduler_mmap
 
-                # Create primary tier (CPU-based)
-                primary_tier = CPUPrimaryTierOffloadingManager(
-                    num_chunks=self.num_chunks,
-                    mmap_region=scheduler_mmap,
-                    **self._cpu_manager_kwargs(),
-                )
+                # Create primary tier (CPU-based).  The default stays the
+                # Python CPUOffloadingManager; "native" swaps in the C++-owned
+                # slot pool while keeping the same SharedOffloadRegion.
+                if self.primary_backend == "native":
+                    from vllm.v1.kv_offload.native_dram.manager import (
+                        NativeDramPrimaryTierManager,
+                    )
+
+                    native_primary = NativeDramPrimaryTierManager(
+                        num_chunks=self.num_chunks,
+                        mmap_region=scheduler_mmap,
+                        **self._cpu_manager_kwargs(),
+                    )
+                    primary_tier = native_primary  # type: ignore[assignment]
+                else:
+                    primary_tier = CPUPrimaryTierOffloadingManager(
+                        num_chunks=self.num_chunks,
+                        mmap_region=scheduler_mmap,
+                        **self._cpu_manager_kwargs(),
+                    )
 
                 # Create secondary tiers. The lock is shared by the tiers and
                 # the tiering manager composed below.
@@ -492,6 +722,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    ssd_write_policy=self.ssd_write_policy,
+                    prefetch_config=self.prefetch_config,
                 )
                 self._manager = tiering_manager
             except Exception:
@@ -529,6 +761,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 self.num_chunks,
                 len(secondary_tiers),
             )
+            if self.primary_backend == "native":
+                logger.info("Primary tier backend: native C++ DRAM slot pool")
+            logger.info("SSD write policy: %s", self.ssd_write_policy)
             if self.secondary_tier_configs and not (
                 self.config.replicated_layout
                 or (
@@ -552,6 +787,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # dict.fromkeys() keeps one copy of a name that two tier types share.
         keys = dict.fromkeys(super().config_info_keys(extra_config))
         keys[TIER_LABEL] = None
+        if extra_config.get("ssd_write_policy", "eager") != "eager":
+            keys["ssd_write_policy"] = None
+            keys["ssd_demotion_slot_cap"] = None
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
             tier_keys = tier_cls.config_info_keys(tier_config)
             assert TIER_LABEL not in tier_keys, (
@@ -632,6 +870,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 num_cpu_chunks=self.num_chunks,
                 mmap_region=worker_mmap,
                 canonical_layout=self.config.canonical_layout,
+                native_copy_plan=bool(self.extra_config.get("native_copy_plan", False)),
                 defer_host_setup=self.async_init,
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
