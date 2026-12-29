@@ -260,3 +260,5 @@ csrc/cpu/cpu_attn_dispatch_generated.h
 /.rocm-wheel/
 /.rocm-kernel-map/
 cache/
+hand/
+Note.md
